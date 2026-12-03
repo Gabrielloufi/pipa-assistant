@@ -23,6 +23,7 @@ import contextlib
 import io
 import ipaddress
 import json
+import os
 import re
 import socket
 import sqlite3
@@ -36,8 +37,17 @@ import httpx
 
 from nanobot.agent.tools.base import Tool
 
-DB = Path.home() / ".local/state/pipa/links.sqlite3"
-CONFIG = Path.home() / ".nanobot/config.json"
+# PIPA_STATE_DIR: one folder per person, when each has their own PiPA (pipa-gateway@<person>)
+DB = Path(os.environ.get("PIPA_STATE_DIR") or Path.home() / ".local/state/pipa") / "links.sqlite3"
+
+
+def _config_path() -> Path:
+    """This instance's nanobot config: `nanobot gateway --config` picks another one."""
+    try:
+        from nanobot.config.loader import get_config_path
+        return Path(get_config_path())
+    except Exception:
+        return Path.home() / ".nanobot/config.json"
 TEXT_CHARS = 12000      # about 3-4k tokens for the summarizing call
 MAX_BYTES = 8_000_000
 KINDS = ["artigo", "notícia", "vídeo", "repositório", "documentação", "ferramenta", "pdf", "post", "outro"]
@@ -186,7 +196,7 @@ def extract(url: str, kind: str, body: bytes, charset: str | None) -> tuple[str,
 
 
 def _llm_settings() -> tuple[str, str, str]:
-    config = json.loads(CONFIG.read_text())
+    config = json.loads(_config_path().read_text())
     custom = config.get("providers", {}).get("custom", {})
     defaults = config.get("agents", {}).get("defaults", {})
     preset = config.get("modelPresets", {}).get(defaults.get("modelPreset") or "", {})

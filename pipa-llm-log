@@ -13,6 +13,9 @@ arguments), tokens and time. That shows things the chat itself hides, such as a 
 
 The log is ~/.local/state/pipa/llm-calls.jsonl, kept under 20 MB (the older half is dropped).
 It holds your conversations: it stays on this Pi, and the page is for your tailnet only.
+PIPA_STATE_DIR moves that folder (one per person, when each has their own PiPA), and
+PIPA_LLM_LOG_VIEWERS (Tailscale logins, comma separated) lets only them open the page:
+`tailscale serve` says who asks. Requests from the Pi itself carry no login and are let in.
 
 Two things it changes, because every call passes through here:
 - Tool schemas: an `allOf` of plain types (Home Assistant's fan percentage is "integer" and
@@ -45,7 +48,9 @@ from urllib.parse import parse_qs, urlsplit
 UPSTREAM = urlsplit(os.environ.get("PIPA_LLM_UPSTREAM", "http://192.168.0.10:8080/v1"))
 PROXY_PORT = int(os.environ.get("PIPA_LLM_LOG_PORT", "8902"))
 PAGE_PORT = int(os.environ.get("PIPA_LLM_LOG_PAGE_PORT", "8903"))
-LOG = Path.home() / ".local/state/pipa/llm-calls.jsonl"
+STATE = Path(os.environ.get("PIPA_STATE_DIR") or Path.home() / ".local/state/pipa")
+LOG = STATE / "llm-calls.jsonl"
+VIEWERS = {v.strip().lower() for v in os.environ.get("PIPA_LLM_LOG_VIEWERS", "").split(",") if v.strip()}
 PROMPTS = LOG.parent / "llm-prompts"
 LINKS_DB = LOG.parent / "links.sqlite3"  # pipa_links' catalog, shown at /links
 MAX_BYTES = 20 * 1024 * 1024
@@ -643,6 +648,10 @@ def render_links(query):
 
 class Page(BaseHTTPRequestHandler):
     def do_GET(self):
+        login = (self.headers.get("Tailscale-User-Login") or "").strip().lower()
+        if VIEWERS and login and login not in VIEWERS:
+            self.send_error(403, "This PiPA's log belongs to someone else")
+            return
         url = urlsplit(self.path)
         limit = min(int((parse_qs(url.query).get("limit") or ["400"])[0]), 5000)
         prompt = re.fullmatch(r"/prompt/([0-9a-f]{12})", url.path)

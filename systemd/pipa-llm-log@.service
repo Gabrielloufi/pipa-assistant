@@ -1,0 +1,12 @@
+[Unit]
+Description=PiPA of %i: records that PiPA's calls to the LLM (ports in llm-log-%i.env)
+After=network-online.target
+
+[Service]
+EnvironmentFile=%h/.config/pipa/llm-log-%i.env
+ExecStart=%h/.local/bin/pipa-llm-log
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
