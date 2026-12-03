@@ -17,7 +17,7 @@ PIPA_STATE_DIR moves that folder (one per person, when each has their own PiPA),
 PIPA_LLM_LOG_VIEWERS (Tailscale logins, comma separated) lets only them open the page:
 `tailscale serve` says who asks. Requests from the Pi itself carry no login and are let in.
 
-Three things it changes, because every call passes through here:
+Four things it changes, because every call passes through here:
 - Tool schemas: an `allOf` of plain types (Home Assistant's fan percentage is "integer" and
   "number 0-100") becomes one type. llama.cpp turns that allOf into a grammar that only allows
   `{}`, so the model could never pass the number.
@@ -26,6 +26,10 @@ Three things it changes, because every call passes through here:
   "[image: <path>]" nanobot adds. Otherwise llama-server answers 500 ("image input is not
   supported"), which nanobot retries as a server error and the turn fails. PIPA_LLM_IMAGES=1 for a
   model with its vision part (mmproj) passes pictures through.
+- Hidden tools (PIPA_LLM_HIDE_TOOLS, comma-separated names or fnmatch patterns): removed from
+  the tools offered to the model. A small model can misuse a tool it doesn't need: with Home
+  Assistant's HassBroadcast it "announced" that it would check the temperature, over and over,
+  instead of reading the sensor.
 - The pause switch: a message that is just "pare" pauses PiPA. From then on every call to the
   model gets a fixed reply instead, so no tool runs (house, reminders, links): a running task
   stops at its next step. "despausar" ends the pause. Plain words, not /commands: nanobot's
@@ -34,6 +38,7 @@ Three things it changes, because every call passes through here:
   running task at once, without pausing.
 """
 
+import fnmatch
 import hashlib
 import html
 import http.client
@@ -56,6 +61,7 @@ PAGE_PORT = int(os.environ.get("PIPA_LLM_LOG_PAGE_PORT", "8903"))
 STATE = Path(os.environ.get("PIPA_STATE_DIR") or Path.home() / ".local/state/pipa")
 LOG = STATE / "llm-calls.jsonl"
 IMAGES = os.environ.get("PIPA_LLM_IMAGES", "0") == "1"
+HIDE_TOOLS = [p.strip() for p in os.environ.get("PIPA_LLM_HIDE_TOOLS", "").split(",") if p.strip()]
 NO_IMAGE = ("[Image not delivered: this model can't see images. To read its text, call imagem_texto "
             "with the path from the [image: ...] above.]")
 VIEWERS = {v.strip().lower() for v in os.environ.get("PIPA_LLM_LOG_VIEWERS", "").split(",") if v.strip()}
@@ -294,6 +300,12 @@ class Proxy(BaseHTTPRequestHandler):
         if logged:
             body = json.loads(raw or b"{}")
             changed = False
+            if body.get("tools") and HIDE_TOOLS:
+                kept = [t for t in body["tools"]
+                        if not any(fnmatch.fnmatchcase(t.get("function", {}).get("name", ""), p) for p in HIDE_TOOLS)]
+                if len(kept) != len(body["tools"]):
+                    body["tools"] = kept
+                    changed = True
             if body.get("tools"):
                 fixed = flatten_schema(body["tools"])
                 if fixed != body["tools"]:
