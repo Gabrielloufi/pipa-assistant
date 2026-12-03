@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pipa-ocr"
+version = "0.1.0"
+description = "nanobot plugin: reads the text in an image the person sent (Tesseract OCR, on this machine)"
+requires-python = ">=3.11"
+
+[project.entry-points."nanobot.tools"]
+imagem_texto = "pipa_ocr:ImageTextTool"
+
+[tool.setuptools]
+py-modules = ["pipa_ocr"]

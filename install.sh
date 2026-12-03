@@ -69,6 +69,9 @@ fi
 LLM_URL="${LLM_URL:?set LLM_URL in $CONF}"
 MODEL="${PIPA_MODEL:?set PIPA_MODEL in $CONF}"
 HA_URL="${HA_URL:-http://127.0.0.1:8123}"
+# PIPA_VISION=1 when PIPA_MODEL can see images (a llama-server preset with its mmproj); with 0,
+# pipa-llm-log turns pictures into a note pointing to imagem_texto (OCR)
+PIPA_VISION="${PIPA_VISION:-0}"
 export PIPA_CONTEXT="${PIPA_CONTEXT:-16384}"
 # Voice notes: a Wyoming speech-to-text server (Whisper on a PC, for example); empty = off
 STT_URL="${STT_URL:-}"
@@ -94,8 +97,9 @@ fi
 "$VENV/bin/nanobot" --version
 # PiPA's nanobot plugins: the time on every turn (nanobot doesn't give it), Google
 # Calendar (its tools load only once its authorization is in the secrets), the link
-# catalog, and the TV remote (its tools load only where couchPie's kiosk is installed)
-for plugin in pipa_clock pipa_calendar pipa_links pipa_tv; do
+# catalog, the TV remote (its tools load only where couchPie's kiosk is installed), and
+# OCR for images people send (loads only where tesseract is installed)
+for plugin in pipa_clock pipa_calendar pipa_links pipa_tv pipa_ocr; do
     "$VENV/bin/pip" install -q --no-deps --force-reinstall "$HERE/$plugin"
 done
 # pipa-stt talks Wyoming to the speech-to-text server
@@ -130,6 +134,7 @@ set +a
 [ -n "${HA_TOKEN:-}" ] || NOTES+=("No HA_TOKEN in $SECRETS yet: PiPA can't see or control the house.")
 [ -n "${TELEGRAM_TOKEN:-}" ] || NOTES+=("No TELEGRAM_TOKEN in $SECRETS yet: no Telegram.")
 [ -n "${GOOGLE_REFRESH_TOKEN:-}" ] || NOTES+=("No Google Calendar yet (optional): see README.md, Google Calendar.")
+command -v tesseract > /dev/null || NOTES+=("No tesseract (optional): PiPA can't read text in images. sudo apt install tesseract-ocr tesseract-ocr-por")
 
 echo "== Settings ($CONFIG)"
 [ -f "$CONFIG" ] || "$VENV/bin/nanobot" onboard --config "$CONFIG" --workspace "$WORKSPACE" < /dev/null > /dev/null
@@ -152,8 +157,8 @@ install -D -m 755 "$HERE/pipa-google-auth" "$HOME/.local/bin/pipa-google-auth"
 install -D -m 755 "$HERE/pipa-stt" "$HOME/.local/bin/pipa-stt"
 if [ -n "$PROFILE" ]; then
     # Only this person's gateway and log; the voice services and the bridge are the main PiPA's
-    printf "PIPA_LLM_UPSTREAM=%s\nPIPA_LLM_LOG_PORT=%s\nPIPA_LLM_LOG_PAGE_PORT=%s\nPIPA_STATE_DIR=%s\nPIPA_LLM_LOG_VIEWERS=%s\n" \
-        "$LLM_URL" "$PIPA_LLM_LOG_PORT" "$PIPA_LLM_LOG_PAGE_PORT" "$STATE_DIR" "${PIPA_LLM_LOG_VIEWERS:-}" \
+    printf "PIPA_LLM_UPSTREAM=%s\nPIPA_LLM_LOG_PORT=%s\nPIPA_LLM_LOG_PAGE_PORT=%s\nPIPA_STATE_DIR=%s\nPIPA_LLM_LOG_VIEWERS=%s\nPIPA_LLM_IMAGES=%s\n" \
+        "$LLM_URL" "$PIPA_LLM_LOG_PORT" "$PIPA_LLM_LOG_PAGE_PORT" "$STATE_DIR" "${PIPA_LLM_LOG_VIEWERS:-}" "$PIPA_VISION" \
         > "$HOME/.config/pipa/llm-log-$PROFILE.env"
     mkdir -p "$UNITS"
     for unit in pipa-llm-log@ pipa-gateway@; do
@@ -161,7 +166,8 @@ if [ -n "$PROFILE" ]; then
     done
     UNIT_LIST="pipa-llm-log@$PROFILE pipa-gateway@$PROFILE"
 else
-    printf "PIPA_LLM_UPSTREAM=%s\nPIPA_LLM_LOG_VIEWERS=%s\n" "$LLM_URL" "${PIPA_LLM_LOG_VIEWERS:-}" > "$HOME/.config/pipa/llm-log.env"
+    printf "PIPA_LLM_UPSTREAM=%s\nPIPA_LLM_LOG_VIEWERS=%s\nPIPA_LLM_IMAGES=%s\n" "$LLM_URL" "${PIPA_LLM_LOG_VIEWERS:-}" "$PIPA_VISION" \
+        > "$HOME/.config/pipa/llm-log.env"
     printf "PIPA_STT_WYOMING=%s\nPIPA_TTS_WYOMING=%s\nPIPA_TTS_VOICE=%s\n" "$STT_URL" "$TTS_URL" "$TTS_VOICE" \
         > "$HOME/.config/pipa/stt.env"
     UNIT_LIST="pipa-llm-log pipa-api pipa-gateway pipa-bridge"
