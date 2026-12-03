@@ -172,6 +172,14 @@ a GPU, the one Home Assistant's voice uses), the installer starts `pipa-stt` on
 - If the server is off, the message arrives without a transcription, and PiPA says it couldn't
   hear it.
 
+### Hiding tools from the model
+
+`PIPA_LLM_HIDE_TOOLS` in the settings (comma-separated tool names or patterns) makes pipa-llm-log
+drop those tools from every call. A small model can misuse a tool it doesn't need. With Home
+Assistant's `HassBroadcast` (it appears once a voice satellite exists), qwen3.5-9b "announced"
+that it would check the temperature, twelve times over, then made up a number.
+`mcp_homeassistant_assist_satellite_HassBroadcast` is a good first entry.
+
 ### Images
 
 A photo or a screenshot sent in a chat reaches the model as "[image: <path>]" plus the picture.
