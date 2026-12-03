@@ -15,6 +15,15 @@
 # Tokens go in ~/.config/pipa/secrets.env, created on the first run: HA_TOKEN for Home
 # Assistant, TELEGRAM_TOKEN and TELEGRAM_ALLOW_FROM for Telegram. Run this again after
 # adding them.
+#
+# One PiPA per person: PIPA_PROFILE=<name> installs another person's own PiPA next to the main
+# one, sharing the Python environment, the plugins and the voice services, with everything
+# else apart: config and data in ~/.nanobot-<name>/, secrets in
+# ~/.config/pipa/secrets-<name>.env, links and model-call log in ~/.local/state/pipa-<name>/,
+# and the services pipa-gateway@<name> and pipa-llm-log@<name>. PIPA_PROFILE_CONF is a file
+# read after the settings, which must set that person's ports: PIPA_GATEWAY_PORT,
+# PIPA_LLM_LOG_PORT, PIPA_LLM_LOG_PAGE_PORT (and PIPA_LOG_TAILNET_PORT to publish their
+# log page). Home Assistant's voice keeps talking to the main PiPA.
 
 set -euo pipefail
 
@@ -27,6 +36,17 @@ SECRETS="$HOME/.config/pipa/secrets.env"
 CONFIG="$HOME/.nanobot/config.json"
 WORKSPACE="$HOME/.nanobot/workspace"
 UNITS="$HOME/.config/systemd/user"
+PROFILE="${PIPA_PROFILE:-}"
+if [ -n "$PROFILE" ]; then
+    if [[ ! "$PROFILE" =~ ^[a-z0-9-]+$ ]]; then
+        echo "PIPA_PROFILE takes lowercase letters, digits and hyphens only." >&2
+        exit 1
+    fi
+    SECRETS="$HOME/.config/pipa/secrets-$PROFILE.env"
+    CONFIG="$HOME/.nanobot-$PROFILE/config.json"
+    WORKSPACE="$HOME/.nanobot-$PROFILE/workspace"
+    STATE_DIR="$HOME/.local/state/pipa-$PROFILE"
+fi
 
 if [ "$(id -u)" -eq 0 ]; then
     echo "Run this as the desktop user, not root." >&2
@@ -38,6 +58,14 @@ if [ ! -f "$CONF" ]; then
 fi
 # shellcheck source=pipa.conf.example
 source "$CONF"
+if [ -n "$PROFILE" ]; then
+    # shellcheck source=/dev/null
+    source "${PIPA_PROFILE_CONF:?PIPA_PROFILE needs PIPA_PROFILE_CONF, with the ports of that person}"
+    for var in PIPA_GATEWAY_PORT PIPA_LLM_LOG_PORT PIPA_LLM_LOG_PAGE_PORT; do
+        [ -n "${!var:-}" ] || { echo "Set $var in $PIPA_PROFILE_CONF" >&2; exit 1; }
+    done
+    export PIPA_PROFILE="$PROFILE" PIPA_WORKSPACE="$WORKSPACE" PIPA_GATEWAY_PORT
+fi
 LLM_URL="${LLM_URL:?set LLM_URL in $CONF}"
 MODEL="${PIPA_MODEL:?set PIPA_MODEL in $CONF}"
 HA_URL="${HA_URL:-http://127.0.0.1:8123}"
@@ -51,7 +79,9 @@ TTS_URL="${TTS_URL:-}"
 TTS_VOICE="${TTS_VOICE:-}"
 # nanobot reaches the LLM through pipa-llm-log, which records each call for its page;
 # PIPA_LLM_LOG=0 in the settings connects it straight to the server instead
-if [ "${PIPA_LLM_LOG:-1}" != 0 ]; then NANOBOT_LLM=http://127.0.0.1:8902/v1; else NANOBOT_LLM=$LLM_URL; fi
+PIPA_LLM_LOG_PORT="${PIPA_LLM_LOG_PORT:-8902}"
+PIPA_LLM_LOG_PAGE_PORT="${PIPA_LLM_LOG_PAGE_PORT:-8903}"
+if [ "${PIPA_LLM_LOG:-1}" != 0 ]; then NANOBOT_LLM=http://127.0.0.1:$PIPA_LLM_LOG_PORT/v1; else NANOBOT_LLM=$LLM_URL; fi
 [ -f "$SOUL" ] || { echo "No persona at $SOUL" >&2; exit 1; }
 NOTES=()
 
@@ -88,6 +118,9 @@ TELEGRAM_ALLOW_FROM=
 GOOGLE_CLIENT_ID=
 GOOGLE_CLIENT_SECRET=
 GOOGLE_REFRESH_TOKEN=
+# Who may open the model-call page on the tailnet: Tailscale logins, comma separated
+# (empty: anyone on the tailnet)
+PIPA_LLM_LOG_VIEWERS=
 EOF
 fi
 set -a
@@ -99,7 +132,7 @@ set +a
 [ -n "${GOOGLE_REFRESH_TOKEN:-}" ] || NOTES+=("No Google Calendar yet (optional): see README.md, Google Calendar.")
 
 echo "== Settings ($CONFIG)"
-[ -f "$CONFIG" ] || "$VENV/bin/nanobot" onboard < /dev/null > /dev/null
+[ -f "$CONFIG" ] || "$VENV/bin/nanobot" onboard --config "$CONFIG" --workspace "$WORKSPACE" < /dev/null > /dev/null
 "$VENV/bin/python" -I "$HERE/configure.py" "$CONFIG" "$NANOBOT_LLM" "$MODEL" "$HA_URL"
 # The persona: replaces nanobot's default, and earlier versions of ours while their first
 # line is still there; once you delete that line, your edits are left alone
@@ -117,20 +150,33 @@ install -D -m 755 "$HERE/pipa-bridge" "$HOME/.local/bin/pipa-bridge"
 install -D -m 755 "$HERE/pipa-llm-log" "$HOME/.local/bin/pipa-llm-log"
 install -D -m 755 "$HERE/pipa-google-auth" "$HOME/.local/bin/pipa-google-auth"
 install -D -m 755 "$HERE/pipa-stt" "$HOME/.local/bin/pipa-stt"
-printf "PIPA_LLM_UPSTREAM=%s\n" "$LLM_URL" > "$HOME/.config/pipa/llm-log.env"
-printf "PIPA_STT_WYOMING=%s\nPIPA_TTS_WYOMING=%s\nPIPA_TTS_VOICE=%s\n" "$STT_URL" "$TTS_URL" "$TTS_VOICE" \
-    > "$HOME/.config/pipa/stt.env"
-UNIT_LIST="pipa-llm-log pipa-api pipa-gateway pipa-bridge"
-if [ -n "$STT_URL" ]; then
-    UNIT_LIST="pipa-stt $UNIT_LIST"
+if [ -n "$PROFILE" ]; then
+    # Only this person's gateway and log; the voice services and the bridge are the main PiPA's
+    printf "PIPA_LLM_UPSTREAM=%s\nPIPA_LLM_LOG_PORT=%s\nPIPA_LLM_LOG_PAGE_PORT=%s\nPIPA_STATE_DIR=%s\nPIPA_LLM_LOG_VIEWERS=%s\n" \
+        "$LLM_URL" "$PIPA_LLM_LOG_PORT" "$PIPA_LLM_LOG_PAGE_PORT" "$STATE_DIR" "${PIPA_LLM_LOG_VIEWERS:-}" \
+        > "$HOME/.config/pipa/llm-log-$PROFILE.env"
+    mkdir -p "$UNITS"
+    for unit in pipa-llm-log@ pipa-gateway@; do
+        install -m 644 "$HERE/systemd/$unit.service" "$UNITS/$unit.service"
+    done
+    UNIT_LIST="pipa-llm-log@$PROFILE pipa-gateway@$PROFILE"
 else
-    systemctl --user disable --now pipa-stt > /dev/null 2>&1 || true
-    NOTES+=("No STT_URL in $CONF: voice notes aren't transcribed.")
+    printf "PIPA_LLM_UPSTREAM=%s\nPIPA_LLM_LOG_VIEWERS=%s\n" "$LLM_URL" "${PIPA_LLM_LOG_VIEWERS:-}" > "$HOME/.config/pipa/llm-log.env"
+    printf "PIPA_STT_WYOMING=%s\nPIPA_TTS_WYOMING=%s\nPIPA_TTS_VOICE=%s\n" "$STT_URL" "$TTS_URL" "$TTS_VOICE" \
+        > "$HOME/.config/pipa/stt.env"
+    UNIT_LIST="pipa-llm-log pipa-api pipa-gateway pipa-bridge"
+    if [ -n "$STT_URL" ]; then
+        UNIT_LIST="pipa-stt $UNIT_LIST"
+    else
+        systemctl --user disable --now pipa-stt > /dev/null 2>&1 || true
+        NOTES+=("No STT_URL in $CONF: voice notes aren't transcribed.")
+    fi
+    mkdir -p "$UNITS"
+    # The per-person templates too, so a later PIPA_PROFILE install finds them current
+    for unit in pipa-llm-log pipa-api pipa-gateway pipa-bridge pipa-stt pipa-llm-log@ pipa-gateway@; do
+        install -m 644 "$HERE/systemd/$unit.service" "$UNITS/$unit.service"
+    done
 fi
-mkdir -p "$UNITS"
-for unit in pipa-llm-log pipa-api pipa-gateway pipa-bridge pipa-stt; do
-    install -m 644 "$HERE/systemd/$unit.service" "$UNITS/$unit.service"
-done
 # User services; lingering starts them at boot, whether or not the desktop logs in
 sudo loginctl enable-linger "$USER"
 systemctl --user daemon-reload
@@ -139,15 +185,19 @@ for unit in $UNIT_LIST; do
     systemctl --user restart "$unit"
 done
 sleep 5
-systemctl --user --no-pager --plain list-units 'pipa-*' | head -7
+systemctl --user --no-pager --plain list-units 'pipa-*' | head -9
 # The page of model calls, for your tailnet only (not Funnel), with the Pi's HTTPS certificate
-if command -v tailscale > /dev/null && sudo tailscale serve --bg --https=8444 http://127.0.0.1:8903 > /dev/null; then
+LOG_TAILNET_PORT=8444
+[ -n "$PROFILE" ] && LOG_TAILNET_PORT="${PIPA_LOG_TAILNET_PORT:-}"
+if [ -z "$LOG_TAILNET_PORT" ]; then
+    NOTES+=("Model calls: http://127.0.0.1:$PIPA_LLM_LOG_PAGE_PORT/ on this Pi (set PIPA_LOG_TAILNET_PORT to publish it).")
+elif command -v tailscale > /dev/null && sudo tailscale serve --bg --https="$LOG_TAILNET_PORT" "http://127.0.0.1:$PIPA_LLM_LOG_PAGE_PORT" > /dev/null; then
     host=$(tailscale status --json | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')
-    NOTES+=("Model calls, for checking what PiPA did: https://$host:8444/")
+    NOTES+=("Model calls, for checking what PiPA did: https://$host:$LOG_TAILNET_PORT/")
 else
-    NOTES+=("Model calls: http://127.0.0.1:8903/ on this Pi (not on the tailnet: set up Tailscale with HTTPS).")
+    NOTES+=("Model calls: http://127.0.0.1:$PIPA_LLM_LOG_PAGE_PORT/ on this Pi (not on the tailnet: set up Tailscale with HTTPS).")
 fi
 
 echo "== Done"
-NOTES+=("In Home Assistant, add the llama.cpp integration at http://127.0.0.1:8901/v1 and make it the voice assistant's conversation agent (see README.md).")
+[ -n "$PROFILE" ] || NOTES+=("In Home Assistant, add the llama.cpp integration at http://127.0.0.1:8901/v1 and make it the voice assistant's conversation agent (see README.md).")
 printf '* %s\n' "${NOTES[@]}"

@@ -11,6 +11,9 @@ unset, so Home Assistant and Telegram are only added once their tokens are in th
 
 PIPA_STT set (by install.sh, when pipa.conf has STT_URL) turns on voice-note transcription
 through pipa-stt on 127.0.0.1:8904.
+
+PIPA_PROFILE set (another person's PiPA): that person's workspace (PIPA_WORKSPACE) and gateway
+port (PIPA_GATEWAY_PORT), and no WebUI websocket, so it doesn't collide with the main PiPA.
 """
 
 import json
@@ -106,6 +109,13 @@ if os.environ.get("HA_TOKEN"):
     merge(config, HOME_ASSISTANT)
 else:
     config.get("tools", {}).get("mcpServers", {}).pop("homeassistant", None)
+if os.environ.get("PIPA_PROFILE"):
+    merge(config, {
+        "agents": {"defaults": {"workspace": os.environ["PIPA_WORKSPACE"]}},
+        "gateway": {"port": int(os.environ["PIPA_GATEWAY_PORT"])},
+        # One WebUI is enough (the main PiPA's): its websocket port would collide
+        "channels": {"websocket": {"enabled": False}},
+    })
 if os.environ.get("TELEGRAM_TOKEN"):
     merge(config, telegram(os.environ.get("TELEGRAM_ALLOW_FROM", "")))
 else:

@@ -1,0 +1,16 @@
+[Unit]
+Description=PiPA of %i: nanobot's gateway for one person (Telegram, reminders, memory)
+After=network-online.target pipa-llm-log@%i.service
+Wants=pipa-llm-log@%i.service
+
+[Service]
+# One person's own PiPA (install.sh with PIPA_PROFILE=%i): their bot, memory and calendar.
+# nanobot keeps sessions, reminders and memory next to the config file it is given.
+EnvironmentFile=%h/.config/pipa/secrets-%i.env
+Environment=PIPA_STATE_DIR=%h/.local/state/pipa-%i
+ExecStart=%h/.local/share/pipa/venv/bin/nanobot gateway --foreground --config %h/.nanobot-%i/config.json
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

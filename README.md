@@ -92,6 +92,39 @@ Put the tokens in `~/.config/pipa/secrets.env` (`nano ~/.config/pipa/secrets.env
 - `TELEGRAM_TOKEN` and `TELEGRAM_ALLOW_FROM`: create a bot with @BotFather; your numeric
   Telegram user ID comes from @userinfobot. Only that ID can talk to the bot.
 
+### One PiPA per person
+
+Another person can have their own PiPA on the same Pi: their own Telegram bot, memory, reminders,
+calendar and links, with the same model, plugins and voice services.
+
+```sh
+PIPA_PROFILE=ana PIPA_PROFILE_CONF=ana.conf PIPA_USER=ana-USER.md ./install.sh
+```
+
+`ana.conf` is read after `pipa.conf` and sets that PiPA's ports, which must not repeat the main
+one's (gateway 18790, log 8902/8903, page 8444):
+
+```sh
+PIPA_GATEWAY_PORT=18791
+PIPA_LLM_LOG_PORT=8912
+PIPA_LLM_LOG_PAGE_PORT=8913
+PIPA_LOG_TAILNET_PORT=8448     # optional: publish their model-call page on the tailnet
+```
+
+| Main PiPA | `PIPA_PROFILE=ana` |
+|---|---|
+| `~/.nanobot/` (config, sessions, reminders, workspace) | `~/.nanobot-ana/` (nanobot keeps its data next to the config it's given) |
+| `~/.config/pipa/secrets.env` | `~/.config/pipa/secrets-ana.env` |
+| `~/.local/state/pipa/` (links, model-call log) | `~/.local/state/pipa-ana/` (`PIPA_STATE_DIR`) |
+| `pipa-gateway`, `pipa-llm-log`, `pipa-api`, `pipa-bridge`, `pipa-stt` | `pipa-gateway@ana`, `pipa-llm-log@ana` |
+
+Home Assistant's voice, the bridge and pipa-stt stay the main PiPA's; the other PiPA uses
+pipa-stt for voice notes too. Its WebUI websocket is off, so the ports don't collide.
+
+**Who sees a model-call page.** `tailscale serve` says who opens it, and
+`PIPA_LLM_LOG_VIEWERS` in the secrets file (Tailscale logins, comma separated) lets only them in.
+Empty means anyone on the tailnet; requests from the Pi itself are always let in.
+
 ### Google Calendar
 
 PiPA can read your Google Calendar and add events to it, through two tools:
