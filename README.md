@@ -172,6 +172,20 @@ a GPU, the one Home Assistant's voice uses), the installer starts `pipa-stt` on
 - If the server is off, the message arrives without a transcription, and PiPA says it couldn't
   hear it.
 
+### Images
+
+A photo or a screenshot sent in a chat reaches the model as "[image: <path>]" plus the picture.
+- **OCR, on the Pi (pipa_ocr):** `imagem_texto(caminho)` reads the text in that image with
+  Tesseract (`sudo apt install tesseract-ocr tesseract-ocr-por`). It reads only files in the
+  nanobot instance's media folder. It works with any model, and covers receipts, documents,
+  screenshots and signs.
+- **A model without vision** (`PIPA_VISION=0`, the default): pipa-llm-log replaces each picture
+  with a note pointing to `imagem_texto`. Without that, llama-server answers 500 ("image input is
+  not supported") and the turn fails.
+- **A model with vision** (`PIPA_VISION=1`): a llama-server preset with its `mmproj`, e.g.
+  `qwen3.5-9b-visao`. The model sees the picture itself and still uses `imagem_texto` for exact
+  numbers and codes. It costs about +0.9 GB of VRAM; keep the context at 16k (see Speed).
+
 ### Talking to PiPA from the phone
 
 The [couchPie](https://github.com/Gabrielloufi/couchpie) phone remote has a PiPA button.

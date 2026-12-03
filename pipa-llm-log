@@ -17,10 +17,15 @@ PIPA_STATE_DIR moves that folder (one per person, when each has their own PiPA),
 PIPA_LLM_LOG_VIEWERS (Tailscale logins, comma separated) lets only them open the page:
 `tailscale serve` says who asks. Requests from the Pi itself carry no login and are let in.
 
-Two things it changes, because every call passes through here:
+Three things it changes, because every call passes through here:
 - Tool schemas: an `allOf` of plain types (Home Assistant's fan percentage is "integer" and
   "number 0-100") becomes one type. llama.cpp turns that allOf into a grammar that only allows
   `{}`, so the model could never pass the number.
+- Images, for a model without vision (PIPA_LLM_IMAGES=0, the default): each picture becomes a
+  note saying it wasn't delivered and pointing to imagem_texto (pipa_ocr), next to the
+  "[image: <path>]" nanobot adds. Otherwise llama-server answers 500 ("image input is not
+  supported"), which nanobot retries as a server error and the turn fails. PIPA_LLM_IMAGES=1 for a
+  model with its vision part (mmproj) passes pictures through.
 - The pause switch: a message that is just "pare" pauses PiPA. From then on every call to the
   model gets a fixed reply instead, so no tool runs (house, reminders, links): a running task
   stops at its next step. "despausar" ends the pause. Plain words, not /commands: nanobot's
@@ -50,6 +55,9 @@ PROXY_PORT = int(os.environ.get("PIPA_LLM_LOG_PORT", "8902"))
 PAGE_PORT = int(os.environ.get("PIPA_LLM_LOG_PAGE_PORT", "8903"))
 STATE = Path(os.environ.get("PIPA_STATE_DIR") or Path.home() / ".local/state/pipa")
 LOG = STATE / "llm-calls.jsonl"
+IMAGES = os.environ.get("PIPA_LLM_IMAGES", "0") == "1"
+NO_IMAGE = ("[Image not delivered: this model can't see images. To read its text, call imagem_texto "
+            "with the path from the [image: ...] above.]")
 VIEWERS = {v.strip().lower() for v in os.environ.get("PIPA_LLM_LOG_VIEWERS", "").split(",") if v.strip()}
 PROMPTS = LOG.parent / "llm-prompts"
 LINKS_DB = LOG.parent / "links.sqlite3"  # pipa_links' catalog, shown at /links
@@ -182,6 +190,19 @@ def command_word(text):
     return re.sub(r"[!.?\s]+$", "", text.lower())
 
 
+def strip_images(messages):
+    """Replaces the pictures in the messages with NO_IMAGE, in place. True when there were any."""
+    found = False
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, list):
+            for i, part in enumerate(content):
+                if isinstance(part, dict) and part.get("type") in ("image_url", "input_image"):
+                    content[i] = {"type": "text", "text": NO_IMAGE}
+                    found = True
+    return found
+
+
 def flatten_schema(node):
     """Merges an allOf of plain types into one schema (see the module's docstring)."""
     if isinstance(node, list):
@@ -272,11 +293,16 @@ class Proxy(BaseHTTPRequestHandler):
         request = None
         if logged:
             body = json.loads(raw or b"{}")
+            changed = False
             if body.get("tools"):
                 fixed = flatten_schema(body["tools"])
                 if fixed != body["tools"]:
                     body["tools"] = fixed
-                    raw = json.dumps(body, ensure_ascii=False).encode()
+                    changed = True
+            if not IMAGES and strip_images(body.get("messages") or []):
+                changed = True
+            if changed:
+                raw = json.dumps(body, ensure_ascii=False).encode()
             request = summarize_request(body, self.channel)
             word = command_word(request["user"])
             reply = None
