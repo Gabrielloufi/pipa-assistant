@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Signs PiPA in to openNutrition, so it can keep your food diary. Run it on the Pi, once.
+
+  pipa-opennutrition-login CODE [--url http://127.0.0.1:8320] [--out FILE]
+
+CODE comes from openNutrition, signed in as you: Settings, sign in on another device. It is
+used once and lasts ten minutes. The script trades it for a session (as a second device of
+yours would) and keeps the session in FILE (default ~/.config/pipa/opennutrition.session,
+readable only by you); it never prints it. The session lasts SESSION_DAYS (30 by default)
+and renews itself each time PiPA uses it.
+
+openNutrition's API tokens can only read, so this is a full session: PiPA can add and remove
+diary entries. To end it, sign it out in openNutrition's list of devices and delete FILE.
+"""
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from http.cookies import SimpleCookie
+from pathlib import Path
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("code")
+    parser.add_argument("--url", default=os.environ.get("PIPA_OPENNUTRITION_URL") or "http://127.0.0.1:8320")
+    parser.add_argument("--out", default=os.environ.get("PIPA_OPENNUTRITION_SESSION_FILE")
+                        or "~/.config/pipa/opennutrition.session")
+    args = parser.parse_args()
+    url = args.url.rstrip("/") + "/api/v1/auth/device-code/redeem"
+    request = urllib.request.Request(url, json.dumps({"code": args.code.strip()}).encode(), {
+        "Content-Type": "application/json", "User-Agent": "PiPA (pipa-opennutrition-login)"})
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            user = json.load(response).get("user") or {}
+            cookies = response.headers.get_all("Set-Cookie") or []
+    except urllib.error.HTTPError as err:
+        sys.exit(f"openNutrition refused the code ({err.code}): it is wrong, used or older than ten minutes. "
+                 "Make a new one.")
+    except urllib.error.URLError as err:
+        sys.exit(f"Couldn't reach openNutrition at {args.url}: {err.reason}")
+    session = None
+    for header in cookies:
+        jar = SimpleCookie()
+        jar.load(header)
+        if "on_session" in jar:
+            session = jar["on_session"].value
+    if not session:
+        sys.exit("openNutrition accepted the code but sent no session.")
+    out = Path(args.out).expanduser()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(session + "\n")
+    print(f"Done: PiPA is signed in to openNutrition as {user.get('name') or user.get('email') or 'you'}; "
+          f"session in {out}. Restart PiPA (systemctl --user restart pipa-gateway pipa-api) to load its tools.")
+
+
+if __name__ == "__main__":
+    main()

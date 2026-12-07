@@ -37,7 +37,10 @@ Telegram ─> nanobot gateway ─┘
 | `pipa_links/` | nanobot's environment | A nanobot plugin: reads a link you send, summarizes and tags it, and finds it again later. |
 | `pipa_tv/` | nanobot's environment | A nanobot plugin: works a [couchPie](https://github.com/Gabrielloufi/couchpie) TV box on the same machine (puts a Netflix title on, opens an app, turns the TV on or off). Loads only where couchPie's `kiosk` is installed. |
 | `pipa-stt` | `~/.local/bin/pipa-stt` | PiPA's speech: OpenAI-style speech-to-text (voice notes) and text-to-speech endpoints in front of your own Wyoming servers (Whisper, a voice). |
-| `pipa-google-auth` | `~/.local/bin/pipa-google-auth` | Authorizes PiPA to use your Google Calendar, once, from a computer with a browser. |
+| `pipa_ocr/` | nanobot's environment | A nanobot plugin: reads the printed text in images people send (Tesseract). Loads only where `tesseract` is installed. |
+| `pipa_saude/` | nanobot's environment | A nanobot plugin: weigh-ins and body composition to a Google Sheet and [openGym](https://opengym.ch), meals to [openNutrition](https://opennutrition.ch)'s diary. Each part loads once configured. |
+| `pipa-google-auth` | `~/.local/bin/pipa-google-auth` | Authorizes PiPA to use your Google Calendar (and, with `--sheets`, Google Sheets), once, from a computer with a browser. |
+| `pipa-opennutrition-login` | `~/.local/bin/pipa-opennutrition-login` | Signs PiPA in to openNutrition with a "sign in on another device" code, once. |
 | `systemd/pipa-*.service` | `~/.config/systemd/user/` | nanobot's API, nanobot's gateway, the bridge and the call log, as user services. |
 | | `~/.local/share/pipa/venv` | nanobot 0.4.1. |
 | | `~/.config/pipa/secrets.env` | Tokens, readable only by you. Created by the first run. |
@@ -200,6 +203,36 @@ A photo or a screenshot sent in a chat reaches the model as "[image: <path>]" pl
 - **A model with vision** (`PIPA_VISION=1`): a llama-server preset with its `mmproj`, e.g.
   `qwen3.5-9b-visao`. The model sees the picture itself and still uses `imagem_texto` for exact
   numbers and codes. It costs about +0.9 GB of VRAM; keep the context at 16k (see Speed).
+
+### Weigh-ins and meals
+
+The `pipa_saude` plugin gives PiPA three tools. Each part loads only when it is configured in
+`secrets.env`; restart PiPA after a change (`systemctl --user restart pipa-gateway pipa-api`).
+
+- **`medidas`**: a day's weight and body composition (body fat, BMI, muscle, resting
+  metabolism, visceral fat, body age), usually read from a photo of the scale. It writes the
+  day's row in a Google Sheet (several photos of the same day fill the same row) and the weight
+  to openGym. It also lists the last days and removes a day, to undo a mistake.
+  - Sheet: `PIPA_SHEET_ID` (from the sheet's address) and, optionally, `PIPA_SHEET_TAB`. Row 1
+    holds the headers DATA, PESO, GORDURA, IMC, MÚSCULO, TMB, GORDURA VISCERAL, IDADE CORPORAL,
+    EQUIPAMENTO (in any order; others are left alone). Needs `pipa-google-auth --sheets`.
+  - openGym: `PIPA_OPENGYM_URL` (e.g. `http://127.0.0.1:8180`) and a token from openGym's
+    Settings > Integrations > API tokens with Body weight at Change directly, in
+    `~/.config/pipa/opengym.token` (or `PIPA_OPENGYM_TOKEN_FILE`). openNutrition imports
+    weigh-ins from openGym when the two are linked.
+- **`refeicao_foto`**: sends a meal photo to openNutrition's own photo analysis, which names
+  the foods, estimates grams and matches them to its catalogue. It saves nothing.
+- **`diario`**: openNutrition's food diary: search the catalogue, add foods to a meal (the
+  photo analysis's or ones found by name, e.g. from a voice note), see a day, remove entries.
+  - `PIPA_OPENNUTRITION_URL` (e.g. `http://127.0.0.1:8320`) and a session made with
+    `pipa-opennutrition-login CODE`, the code from openNutrition's "sign in on another device".
+    openNutrition's API tokens only read, so this is a full session of your account.
+  - The photo analysis needs an AI provider in openNutrition. A local llama.cpp server works
+    as `AI_PROVIDER=openai-compatible` with `OPENAI_COMPAT_BASE_URL=http://<pc>:8080/v1` and a
+    vision model; turn its thinking off (`reasoning = off` in its preset), or a photo takes
+    half a minute longer.
+
+PiPA asks before it writes or removes anything (SOUL.md says so, and the tool descriptions too).
 
 ### Talking to PiPA from the phone
 
