@@ -72,6 +72,8 @@ HA_URL="${HA_URL:-http://127.0.0.1:8123}"
 # PIPA_VISION=1 when PIPA_MODEL can see images (a llama-server preset with its mmproj); with 0,
 # pipa-llm-log turns pictures into a note pointing to imagem_texto (OCR)
 PIPA_VISION="${PIPA_VISION:-0}"
+# PIPA_LLM_HIDE_TOOLS: tools (comma-separated names or patterns) pipa-llm-log keeps from the model,
+# e.g. mcp_homeassistant_assist_satellite_HassBroadcast
 export PIPA_CONTEXT="${PIPA_CONTEXT:-16384}"
 # Voice notes: a Wyoming speech-to-text server (Whisper on a PC, for example); empty = off
 STT_URL="${STT_URL:-}"
@@ -160,14 +162,15 @@ if [ -n "$PROFILE" ]; then
     printf "PIPA_LLM_UPSTREAM=%s\nPIPA_LLM_LOG_PORT=%s\nPIPA_LLM_LOG_PAGE_PORT=%s\nPIPA_STATE_DIR=%s\nPIPA_LLM_LOG_VIEWERS=%s\nPIPA_LLM_IMAGES=%s\n" \
         "$LLM_URL" "$PIPA_LLM_LOG_PORT" "$PIPA_LLM_LOG_PAGE_PORT" "$STATE_DIR" "${PIPA_LLM_LOG_VIEWERS:-}" "$PIPA_VISION" \
         > "$HOME/.config/pipa/llm-log-$PROFILE.env"
+    printf "PIPA_LLM_HIDE_TOOLS=%s\n" "${PIPA_LLM_HIDE_TOOLS:-}" >> "$HOME/.config/pipa/llm-log-$PROFILE.env"
     mkdir -p "$UNITS"
     for unit in pipa-llm-log@ pipa-gateway@; do
         install -m 644 "$HERE/systemd/$unit.service" "$UNITS/$unit.service"
     done
     UNIT_LIST="pipa-llm-log@$PROFILE pipa-gateway@$PROFILE"
 else
-    printf "PIPA_LLM_UPSTREAM=%s\nPIPA_LLM_LOG_VIEWERS=%s\nPIPA_LLM_IMAGES=%s\n" "$LLM_URL" "${PIPA_LLM_LOG_VIEWERS:-}" "$PIPA_VISION" \
-        > "$HOME/.config/pipa/llm-log.env"
+    printf "PIPA_LLM_UPSTREAM=%s\nPIPA_LLM_LOG_VIEWERS=%s\nPIPA_LLM_IMAGES=%s\nPIPA_LLM_HIDE_TOOLS=%s\n" \
+        "$LLM_URL" "${PIPA_LLM_LOG_VIEWERS:-}" "$PIPA_VISION" "${PIPA_LLM_HIDE_TOOLS:-}" > "$HOME/.config/pipa/llm-log.env"
     printf "PIPA_STT_WYOMING=%s\nPIPA_TTS_WYOMING=%s\nPIPA_TTS_VOICE=%s\n" "$STT_URL" "$TTS_URL" "$TTS_VOICE" \
         > "$HOME/.config/pipa/stt.env"
     UNIT_LIST="pipa-llm-log pipa-api pipa-gateway pipa-bridge"
