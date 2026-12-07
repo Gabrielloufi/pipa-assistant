@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pipa-saude"
+version = "0.1.0"
+description = "nanobot plugin: weigh-ins to a Google Sheet and openGym, meals to openNutrition's diary"
+requires-python = ">=3.11"
+
+[project.entry-points."nanobot.tools"]
+medidas = "pipa_saude:MeasurementsTool"
+refeicao_foto = "pipa_saude:MealPhotoTool"
+diario = "pipa_saude:DiaryTool"
+
+[tool.setuptools]
+py-modules = ["pipa_saude"]

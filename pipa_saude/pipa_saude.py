@@ -1,0 +1,781 @@
+"""PiPA's health log for nanobot: body measurements and meals.
+
+  medidas         a day's weigh-in and body composition: write it to a Google Sheet and to
+                  openGym, see the last days, or remove a day (both, or one of them)
+  refeicao_foto   what openNutrition's own photo analysis sees on a plate the person sent,
+                  with catalogue matches; saves nothing
+  diario          openNutrition's food diary: search the catalogue, add foods (also the result
+                  of refeicao_foto), see a day, remove entries
+
+Each part loads only when it is configured, through the environment (secrets.env):
+
+  Sheet       PIPA_SHEET_ID (and PIPA_SHEET_TAB, else the first tab), with the Google
+              authorization of pipa-google-auth --sheets (GOOGLE_CLIENT_ID, ...SECRET,
+              ...REFRESH_TOKEN). Columns are found by their header in row 1: DATA, PESO,
+              GORDURA, IMC, MÚSCULO, TMB, GORDURA VISCERAL, IDADE CORPORAL, EQUIPAMENTO.
+  openGym     PIPA_OPENGYM_URL and a scoped API token (Body weight: Change directly) in
+              PIPA_OPENGYM_TOKEN_FILE (default ~/.config/pipa/opengym.token).
+  openNutrition  PIPA_OPENNUTRITION_URL and a session in PIPA_OPENNUTRITION_SESSION_FILE
+              (default ~/.config/pipa/opennutrition.session), made with pipa-opennutrition-login
+              from a "sign in another device" code. openNutrition's tokens only read, so this is a
+              full session: PiPA can add and remove diary entries. The photo analysis needs an AI
+              provider set in openNutrition.
+
+openGym's weigh-ins follow its own format (frontend/src/lib/weigh-ins.js): a day holds its
+readings in `ins`, `w` mirrors the day's first reading, `t` is the latest stamp. A write sends
+back the whole scoped document over the revision it read, as openGym's API asks.
+"""
+
+import asyncio
+import json
+import os
+import random
+import re
+import string
+import time
+import unicodedata
+import urllib.parse
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import httpx
+
+from nanobot.agent.tools.base import Tool
+
+GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+SHEETS = "https://sheets.googleapis.com/v4/spreadsheets"
+GOOGLE_ENV = ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REFRESH_TOKEN")
+SHEET_EPOCH = date(1899, 12, 30)
+MAX_PHOTO_BYTES = 20 * 1024 * 1024
+ANALYSIS_WAIT_S = 150
+
+# Sheet columns: field -> how its header starts (upper case, no accents). Order matters:
+# "GORDURA VISCERAL" before "GORDURA".
+COLUMNS = [
+    ("data", "DATA"), ("peso_kg", "PESO"), ("gordura_visceral", "GORDURA VISCERAL"),
+    ("gordura_pct", "GORDURA"), ("imc", "IMC"), ("musculo_pct", "MUSCULO"), ("tmb_kcal", "TMB"),
+    ("idade_corporal", "IDADE"), ("equipamento", "EQUIPAMENTO"),
+]
+FRACTIONS = {"gordura_pct", "musculo_pct"}  # the sheet keeps them as fractions shown as %
+LABELS = {"peso_kg": "peso (kg)", "gordura_pct": "gordura (%)", "imc": "IMC", "musculo_pct": "músculo (%)",
+          "tmb_kcal": "TMB (kcal)", "gordura_visceral": "gordura visceral", "idade_corporal": "idade corporal",
+          "equipamento": "equipamento"}
+VALUE_FIELDS = ["peso_kg", "gordura_pct", "imc", "musculo_pct", "tmb_kcal", "gordura_visceral", "idade_corporal",
+                "equipamento"]
+
+_google: dict[str, Any] = {"value": None, "expires": 0.0}
+_google_lock = asyncio.Lock()
+_opengym_lock = asyncio.Lock()
+
+
+class HealthError(Exception):
+    pass
+
+
+def _norm(text: str) -> str:
+    text = unicodedata.normalize("NFKD", str(text)).encode("ascii", "ignore").decode()
+    return re.sub(r"\s+", " ", text).strip().upper()
+
+
+def _num(value: Any) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _fmt(value: Any) -> str:
+    if isinstance(value, float):
+        return f"{value:.3f}".rstrip("0").rstrip(".").replace(".", ",")
+    return str(value)
+
+
+# ---------------------------------------------------------------- Google Sheets
+
+def sheet_ready() -> bool:
+    return bool(os.environ.get("PIPA_SHEET_ID")) and all(os.environ.get(n) for n in GOOGLE_ENV)
+
+
+async def _google_token(client: httpx.AsyncClient) -> str:
+    async with _google_lock:
+        if _google["value"] and time.time() < _google["expires"] - 60:
+            return _google["value"]
+        r = await client.post(GOOGLE_TOKEN_URL, data={
+            "client_id": os.environ["GOOGLE_CLIENT_ID"], "client_secret": os.environ["GOOGLE_CLIENT_SECRET"],
+            "refresh_token": os.environ["GOOGLE_REFRESH_TOKEN"], "grant_type": "refresh_token"})
+        if r.status_code != 200:
+            raise HealthError("the Google authorization failed; it may have to be made again with "
+                              "pipa-google-auth --sheets")
+        data = r.json()
+        if "spreadsheets" not in data.get("scope", ""):
+            raise HealthError("the Google authorization has no access to spreadsheets; make it again with "
+                              "pipa-google-auth --sheets")
+        _google.update(value=data["access_token"], expires=time.time() + data.get("expires_in", 3600))
+        return _google["value"]
+
+
+async def _sheets(method: str, path: str, *, params: dict | None = None, body: dict | None = None) -> dict:
+    async with httpx.AsyncClient(timeout=30) as client:
+        for attempt in (1, 2):
+            token = await _google_token(client)
+            r = await client.request(method, f"{SHEETS}/{os.environ['PIPA_SHEET_ID']}{path}", params=params,
+                                     json=body, headers={"Authorization": f"Bearer {token}"})
+            if r.status_code == 401 and attempt == 1:
+                _google["value"] = None
+                continue
+            break
+        if r.status_code >= 400:
+            try:
+                message = r.json()["error"]["message"]
+            except (ValueError, KeyError, TypeError):
+                message = r.text[:200]
+            raise HealthError(f"Google Sheets answered {r.status_code}: {message}")
+        return r.json() if r.content else {}
+
+
+class Sheet:
+    """The measurement tab: its id, title, columns (field -> index) and rows (without the header)."""
+
+    def __init__(self, sheet_id: int, title: str, columns: dict[str, int], rows: list[list]):
+        self.sheet_id, self.title, self.columns, self.rows = sheet_id, title, columns, rows
+
+    @staticmethod
+    def a1(index: int) -> str:
+        letters = ""
+        index += 1
+        while index:
+            index, rest = divmod(index - 1, 26)
+            letters = chr(65 + rest) + letters
+        return letters
+
+    def ref(self, field: str, row: int) -> str:
+        return f"'{self.title}'!{self.a1(self.columns[field])}{row}"
+
+    def day_at(self, i: int) -> date | None:
+        """The day in data row i (0-based, header excluded): a date cell, or text like 2026-12-07 or 07/12/2026."""
+        row = self.rows[i]
+        cell = row[self.columns["data"]] if len(row) > self.columns["data"] else None
+        if isinstance(cell, (int, float)) and cell > 0:
+            return SHEET_EPOCH + timedelta(days=int(cell))
+        text = str(cell or "").strip()
+        for fmt in ("%Y-%m-%d", "%d/%m/%Y"):
+            try:
+                return datetime.strptime(text, fmt).date()
+            except ValueError:
+                pass
+        return None
+
+    def row_of(self, day: date) -> int | None:
+        """The sheet row number (1-based) holding that day, the last one if there are several."""
+        found = None
+        for i in range(len(self.rows)):
+            if self.day_at(i) == day:
+                found = i + 2
+        return found
+
+    def value(self, row: int, field: str) -> Any:
+        values = self.rows[row - 2] if 0 <= row - 2 < len(self.rows) else []
+        i = self.columns.get(field)
+        return values[i] if i is not None and i < len(values) else ""
+
+
+async def load_sheet() -> Sheet:
+    meta = await _sheets("GET", "", params={"fields": "sheets.properties(sheetId,title)"})
+    tabs = [s["properties"] for s in meta.get("sheets", [])]
+    wanted = os.environ.get("PIPA_SHEET_TAB")
+    tab = next((t for t in tabs if t["title"] == wanted), None) if wanted else (tabs[0] if tabs else None)
+    if not tab:
+        raise HealthError(f"the spreadsheet has no tab named {wanted!r}")
+    rng = f"'{tab['title']}'!A1:Z"
+    data = await _sheets("GET", f"/values/{urllib.parse.quote(rng, safe='')}", params={
+        "valueRenderOption": "UNFORMATTED_VALUE", "dateTimeRenderOption": "SERIAL_NUMBER"})
+    values = data.get("values", [])
+    if not values:
+        raise HealthError("the spreadsheet tab is empty: it needs its header in row 1")
+    columns: dict[str, int] = {}
+    for i, header in enumerate(values[0]):
+        h = _norm(header)
+        for field, start in COLUMNS:
+            if field not in columns and h.startswith(start):
+                columns[field] = i
+                break
+    if "data" not in columns:
+        raise HealthError("no DATA column in row 1 of the spreadsheet")
+    rows = values[1:]
+    while rows and not any(str(c).strip() for c in rows[-1]):
+        rows.pop()
+    return Sheet(tab["sheetId"], tab["title"], columns, rows)
+
+
+def sheet_value(field: str, value: Any) -> Any:
+    if field in FRACTIONS:
+        v = _num(value)
+        return round(v / 100, 4) if v > 1 else v
+    if field in ("tmb_kcal", "gordura_visceral", "idade_corporal"):
+        v = _num(value)
+        return int(v) if v == int(v) else v
+    if field in ("peso_kg", "imc"):
+        return round(_num(value), 2)
+    return str(value)
+
+
+def shown(field: str, value: Any) -> str:
+    if value in ("", None):
+        return "-"
+    if field in FRACTIONS and isinstance(value, (int, float)) and value <= 1:
+        return _fmt(round(value * 100, 1)) + "%"
+    return _fmt(value)
+
+
+async def sheet_write(day: date, values: dict[str, Any]) -> str:
+    sheet = await load_sheet()
+    missing = [LABELS[f] for f in values if f not in sheet.columns]
+    row = sheet.row_of(day)
+    before = {}
+    if row is None:
+        row = len(sheet.rows) + 2
+        if row > 2:  # the new row looks like the one above it (dates, percentages)
+            await _sheets("POST", ":batchUpdate", body={"requests": [{"copyPaste": {
+                "source": {"sheetId": sheet.sheet_id, "startRowIndex": row - 2, "endRowIndex": row - 1},
+                "destination": {"sheetId": sheet.sheet_id, "startRowIndex": row - 1, "endRowIndex": row},
+                "pasteType": "PASTE_FORMAT"}}]})
+        data = [{"range": sheet.ref("data", row), "values": [[day.isoformat()]]}]
+        what = "new row"
+    else:
+        before = {f: sheet.value(row, f) for f in values if f in sheet.columns}
+        data = []
+        what = "row of that day, updated"
+    data += [{"range": sheet.ref(f, row), "values": [[sheet_value(f, v)]]} for f, v in values.items()
+             if f in sheet.columns]
+    await _sheets("POST", "/values:batchUpdate", body={"valueInputOption": "USER_ENTERED", "data": data})
+    changed = ", ".join(
+        f"{LABELS[f]} {shown(f, before.get(f))} -> {shown(f, sheet_value(f, v))}" if before.get(f) not in ("", None)
+        else f"{LABELS[f]} {shown(f, sheet_value(f, v))}" for f, v in values.items() if f in sheet.columns)
+    note = f" (no column for: {', '.join(missing)})" if missing else ""
+    return f"Spreadsheet, row {row} ({what}): {changed}{note}."
+
+
+async def sheet_recent(days: int, today: date) -> str:
+    sheet = await load_sheet()
+    first = today - timedelta(days=days)
+    lines = []
+    for i in range(len(sheet.rows)):
+        d = sheet.day_at(i)
+        if d and d >= first:
+            parts = [f"{LABELS[f]} {shown(f, sheet.value(i + 2, f))}" for f in VALUE_FIELDS
+                     if f in sheet.columns and sheet.value(i + 2, f) not in ("", None)]
+            lines.append(f"- {d.isoformat()} (row {i + 2}): " + ", ".join(parts))
+    return "Spreadsheet:\n" + ("\n".join(lines) if lines else "- nothing in that period")
+
+
+async def sheet_remove(day: date) -> str:
+    sheet = await load_sheet()
+    row = sheet.row_of(day)
+    if row is None:
+        return f"Spreadsheet: no row for {day.isoformat()}."
+    await _sheets("POST", ":batchUpdate", body={"requests": [{"deleteDimension": {"range": {
+        "sheetId": sheet.sheet_id, "dimension": "ROWS", "startIndex": row - 1, "endIndex": row}}}]})
+    return f"Spreadsheet: row {row} ({day.isoformat()}) removed."
+
+
+# ---------------------------------------------------------------- openGym
+
+def opengym_ready() -> bool:
+    return bool(os.environ.get("PIPA_OPENGYM_URL")) and _opengym_token_file().is_file()
+
+
+def _opengym_token_file() -> Path:
+    return Path(os.environ.get("PIPA_OPENGYM_TOKEN_FILE") or "~/.config/pipa/opengym.token").expanduser()
+
+
+async def _opengym(method: str, body: dict | None = None) -> tuple[int, dict]:
+    token = _opengym_token_file().read_text().strip()
+    url = os.environ["PIPA_OPENGYM_URL"].rstrip("/") + "/api/token/data"
+    async with httpx.AsyncClient(timeout=20) as client:
+        r = await client.request(method, url, json=body, headers={"Authorization": f"Bearer {token}"})
+    try:
+        data = r.json()
+    except ValueError:
+        data = {}
+    if r.status_code in (401, 403) and method == "GET":
+        raise HealthError("openGym refused the token (expired or revoked?); make a new one in openGym, "
+                          "Settings > Integrations > API tokens, with Body weight: Change directly")
+    return r.status_code, data
+
+
+def _clean_time(value: Any) -> str | None:
+    m = re.match(r"^(\d{1,2}):(\d{2})", str(value or "").strip())
+    if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+        return None
+    return f"{int(m.group(1)):02d}:{m.group(2)}"
+
+
+def _readings(day: dict) -> list[dict]:
+    if isinstance(day.get("ins"), list):
+        return [r for r in day["ins"] if isinstance(r, dict) and _num(r.get("w")) > 0]
+    if _num(day.get("w")) <= 0:
+        return []
+    return [{"id": "0", "at": None, "w": _num(day["w"]), "t": int(_num(day.get("t")))}]
+
+
+def _by_time(r: dict) -> tuple:
+    return (r.get("at") or "", _num(r.get("t")))
+
+
+def _settle(day: dict, mode: str) -> None:
+    gone = day.get("gone") if isinstance(day.get("gone"), dict) else {}
+    ins = [r for r in day["ins"] if not (_num(gone.get(str(r.get("id")))) >= max(_num(r.get("t")), 1))]
+    ins.sort(key=_by_time)
+    day["ins"] = ins
+    ws = [_num(r["w"]) for r in ins]
+    day["w"] = ws[-1] if mode == "last" else round(sum(ws) / len(ws), 2) if mode == "avg" else ws[0]
+    day["t"] = int(max([_num(day.get("t"))] + [_num(r.get("t")) for r in ins] + [_num(v) for v in gone.values()]))
+    if all(r.get("src") for r in ins):
+        day["src"] = ins[0]["src"]
+    else:
+        day.pop("src", None)
+
+
+def add_weigh_in(state: dict, d: str, at: str | None, kg: float, now_ms: int) -> float:
+    """openGym's addWeighIn (lib/weigh-ins.js) for one reading in kg; returns it in the profile's unit."""
+    unit = state.get("unit") or "kg"
+    w = round(kg * 2.2046226218 if unit == "lb" else kg, 1)
+    mode = state.get("bwDaily") if state.get("bwDaily") in ("first", "avg", "last") else "first"
+    tm = _clean_time(at)
+    rid = "".join(random.choices(string.ascii_lowercase + string.digits, k=6)) + format(now_ms, "x")[-3:]
+    reading = {"id": rid, "at": tm, "w": w, "t": now_ms}
+    days = state.get("bodyweight") if isinstance(state.get("bodyweight"), list) else []
+    state["bodyweight"] = days
+    day = next((b for b in days if isinstance(b, dict) and b.get("d") == d), None)
+    if day is None:
+        days.append({"d": d, "w": w, "t": now_ms, "ins": [reading]})
+    else:
+        if not isinstance(day.get("ins"), list):
+            day["ins"] = _readings(day)
+            day.pop("src", None)
+        same = next((r for r in day["ins"] if tm and not r.get("src") and _clean_time(r.get("at")) == tm), None)
+        if same:
+            same.update(w=w, t=now_ms)
+        else:
+            day["ins"].append(reading)
+        if isinstance(day.get("gone"), dict):
+            day["gone"].pop(rid, None)
+        _settle(day, mode)
+    days.sort(key=lambda b: str(b.get("d", "")))
+    return w
+
+
+async def opengym_change(change) -> Any:
+    """Reads the scoped document, applies change(state), writes it over the revision read (twice on 409)."""
+    async with _opengym_lock:
+        for _ in range(3):
+            code, data = await _opengym("GET")
+            if code != 200:
+                raise HealthError(f"openGym answered {code} reading the profile")
+            state = data["state"]
+            result = change(state)
+            if result is False:  # nothing to change
+                return result
+            body = {"state": state, "baseRev": data["rev"]}
+            if data.get("wid"):
+                body["baseWid"] = data["wid"]
+            code, reply = await _opengym("PUT", body)
+            if code == 409:
+                continue
+            if code >= 400:
+                raise HealthError(f"openGym refused the change ({code}: {reply.get('error') or reply})")
+            return result
+        raise HealthError("openGym's profile kept changing while writing; try again")
+
+
+async def opengym_recent(days: int, today: date) -> str:
+    code, data = await _opengym("GET")
+    if code != 200:
+        raise HealthError(f"openGym answered {code}")
+    unit = data["state"].get("unit") or "kg"
+    first = (today - timedelta(days=days)).isoformat()
+    lines = []
+    for b in data["state"].get("bodyweight") or []:
+        if isinstance(b, dict) and str(b.get("d", "")) >= first:
+            rs = ", ".join(f"{r.get('at') or 'sem hora'} {_fmt(_num(r['w']))}" for r in sorted(_readings(b), key=_by_time))
+            lines.append(f"- {b['d']}: {_fmt(_num(b.get('w')))} {unit} (readings: {rs})")
+    return "openGym:\n" + ("\n".join(lines) if lines else "- nothing in that period")
+
+
+# ---------------------------------------------------------------- openNutrition
+
+def nutrition_ready() -> bool:
+    return bool(os.environ.get("PIPA_OPENNUTRITION_URL")) and _session_file().is_file()
+
+
+def _session_file() -> Path:
+    return Path(os.environ.get("PIPA_OPENNUTRITION_SESSION_FILE") or "~/.config/pipa/opennutrition.session").expanduser()
+
+
+async def _on(method: str, path: str, *, params: dict | None = None, body: dict | None = None,
+              files: dict | None = None, timeout: float = 30) -> Any:
+    """openNutrition's API with the session cookie. No Origin header: its CSRF check lets
+    non-browser clients through."""
+    cookie = _session_file().read_text().strip()
+    url = os.environ["PIPA_OPENNUTRITION_URL"].rstrip("/") + path
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        r = await client.request(method, url, params=params, json=body, files=files,
+                                 headers={"Cookie": f"on_session={cookie}"})
+    if r.status_code == 401:
+        raise HealthError("the openNutrition session ended; it needs a new 'sign in another device' code "
+                          "(pipa-opennutrition-login)")
+    try:
+        data = r.json()
+    except ValueError:
+        data = {}
+    if r.status_code >= 400:
+        msg = None
+        if isinstance(data, dict):
+            err = data.get("error")
+            msg = (err.get("message") if isinstance(err, dict) else err) or data.get("message")
+        raise HealthError(f"openNutrition answered {r.status_code}: {msg or r.text[:200]}")
+    return data
+
+
+def _kcal(nutrients: Any) -> float | None:
+    if isinstance(nutrients, dict) and isinstance(nutrients.get("energy"), (int, float)):
+        return float(nutrients["energy"])
+    return None
+
+
+RAW = re.compile(r"\b(raw|dry|dried|uncooked|unprepared|flour|powder)\b", re.I)
+
+
+def _food_line(f: dict) -> str:
+    kcal = _kcal(f.get("nutrients"))
+    basis = f.get("basisUnit") or "g"
+    per = "100 g" if basis == "g" else "100 ml" if basis == "ml" else "serving"
+    brand = f" ({f['brand']})" if f.get("brand") else ""
+    energy = f", {round(kcal)} kcal/{per}" if kcal is not None else ""
+    # the catalogue is mostly raw foods: a raw match for a cooked food counts 2-3x the energy
+    raw = " [RAW/DRY]" if RAW.search(str(f.get("name") or "")) else ""
+    return f"[{f.get('id')}] {f.get('name')}{brand}{energy}{raw}"
+
+
+def _entry_line(e: dict) -> str:
+    kcal = _kcal(e.get("nutrients"))
+    amount = _fmt(_num(e.get("amount")))
+    unit = e.get("unit") or ""
+    unit = "porção" if unit.startswith("serving") else unit
+    est = " (estimated)" if e.get("estimated") else ""
+    return (f"[{e.get('id')}] {e.get('name')} {amount} {unit}"
+            + (f", {round(kcal)} kcal" if kcal is not None else "") + est)
+
+
+def _media_dir() -> Path:
+    try:
+        from nanobot.config.paths import get_media_dir
+        return Path(get_media_dir()).resolve()
+    except Exception:
+        return (Path.home() / ".nanobot" / "media").resolve()
+
+
+def _photo(raw: str) -> Path | str:
+    raw = raw.strip().removeprefix("[image:").removesuffix("]").strip()
+    try:
+        path = Path(raw).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError):
+        return f"There's no file at {raw}. Use the path from the message's [image: ...] exactly."
+    if not path.is_relative_to(_media_dir()):
+        return "Only images the person sent in this chat can be used (nanobot's media folder)."
+    if not path.is_file() or path.stat().st_size > MAX_PHOTO_BYTES:
+        return "That isn't an image file of up to 20 MB."
+    return path
+
+
+async def analyse_photo(path: Path) -> dict:
+    data = await _on("POST", "/api/v1/ai/analyze", files={"photo": (path.name, path.read_bytes(), "image/jpeg")},
+                     timeout=ANALYSIS_WAIT_S)
+    analysis = data.get("analysis") or {}
+    deadline = time.time() + ANALYSIS_WAIT_S
+    while analysis.get("status") == "pending" and time.time() < deadline:
+        await asyncio.sleep(3)
+        analysis = (await _on("GET", f"/api/v1/ai/analyses/{analysis['id']}")).get("analysis") or analysis
+    return analysis
+
+
+def describe_analysis(a: dict) -> str:
+    status = a.get("status")
+    if status == "pending":
+        return f"The analysis {a.get('id')} is still running; ask again in a minute."
+    if status != "done":
+        return f"The analysis failed: {a.get('error') or status}."
+    result = a.get("result") or {}
+    if not result.get("isFood"):
+        return "openNutrition says the photo shows no food."
+    lines = [f"Analysis {a.get('id')} (model {a.get('model')}). Foods it sees, each with catalogue matches "
+             "(id in brackets; the first is the best guess):"]
+    for i, c in enumerate(result.get("candidates") or [], 1):
+        grams = c.get("estimatedGrams")
+        name = c.get("label") or c.get("name")
+        portion = f", {c['portionDescription']}" if c.get("portionDescription") else ""
+        lines.append(f"{i}. {name} ({c.get('name')}): ~{_fmt(grams) if grams else '?'} g{portion}, "
+                     f"confidence {c.get('confidence')}")
+        matches = c.get("matches") or []
+        if matches:
+            for m in matches[:3]:
+                lines.append(f"   - {_food_line(m)}")
+        else:
+            lines.append("   - nothing in the catalogue: search with diario(acao='buscar') or leave it out")
+    if result.get("uncertainties"):
+        lines.append("Uncertain: " + "; ".join(result["uncertainties"]))
+    lines.append("Nothing is saved yet. Show the person the foods and grams, fix what they correct, and "
+                 "only after they agree save with diario(acao='adicionar', analise_id=..., itens=[...]). "
+                 "Never save a RAW/DRY grain, legume or pasta (rice, beans, lentils, pasta, oats) for a cooked one: it "
+                 "counts 2-3x the energy; say the catalogue lacks the cooked one. Raw vegetables are fine.")
+    return "\n".join(lines)
+
+
+async def meal_slots() -> list[dict]:
+    me = await _on("GET", "/api/v1/me")
+    user = me.get("user") if isinstance(me, dict) and "user" in me else me
+    slots = ((user or {}).get("settings") or {}).get("mealSlots") or []
+    return [s for s in slots if isinstance(s, dict) and s.get("id")]
+
+
+# ---------------------------------------------------------------- tools
+
+class _HealthTool(Tool):
+    def __init__(self, timezone: str = "UTC"):
+        self._timezone = timezone
+
+    @classmethod
+    def create(cls, ctx: Any) -> "_HealthTool":
+        return cls(getattr(ctx, "timezone", None) or "UTC")
+
+    def now(self) -> datetime:
+        return datetime.now(ZoneInfo(self._timezone))
+
+    def day(self, value: str | None) -> date:
+        if not value:
+            return self.now().date()
+        try:
+            return date.fromisoformat(str(value).strip()[:10])
+        except ValueError:
+            raise HealthError(f"'{value}' isn't a date: use YYYY-MM-DD")
+
+
+class MeasurementsTool(_HealthTool):
+    @classmethod
+    def enabled(cls, ctx: Any) -> bool:
+        return sheet_ready() or opengym_ready()
+
+    @property
+    def name(self) -> str:
+        return "medidas"
+
+    @property
+    def description(self) -> str:
+        return ("The person's weigh-ins and body composition (from their scale, often a photo of its screen). "
+                "acao='registrar' writes a day's values to their spreadsheet and the weight to openGym: give only "
+                "the values you have; values of the same day go to the same row (a scale shows one value per "
+                "screen, so several photos fill one day). acao='ver' lists the last days. acao='apagar' removes a "
+                "day (onde: 'ambos', 'planilha' or 'opengym'), to undo a mistake. Before 'registrar' or 'apagar', "
+                "tell the person exactly what will be written or removed and wait for their yes. Read a scale's "
+                "digits by looking at the photo, never with OCR. Ignore a scale's history line (e.g. '7 days "
+                "120.7'): it is an old value.")
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        num = {"type": "number"}
+        return {"type": "object", "properties": {
+            "acao": {"type": "string", "enum": ["registrar", "ver", "apagar"]},
+            "data": {"type": "string", "description": "YYYY-MM-DD; default today"},
+            "hora": {"type": "string", "description": "HH:MM of the weigh-in; default now"},
+            "peso_kg": {**num, "description": "body weight in kg"},
+            "gordura_pct": {**num, "description": "body fat, in % (e.g. 33.8)"},
+            "imc": {**num, "description": "BMI"},
+            "musculo_pct": {**num, "description": "skeletal muscle, in % (e.g. 31.0)"},
+            "tmb_kcal": {**num, "description": "resting metabolism (RM), kcal"},
+            "gordura_visceral": {**num, "description": "visceral fat level"},
+            "idade_corporal": {**num, "description": "body age, years"},
+            "equipamento": {"type": "string", "description": "default 'Balança' (the home scale)"},
+            "dias": {"type": "integer", "description": "for 'ver': how many days back, default 14"},
+            "onde": {"type": "string", "enum": ["ambos", "planilha", "opengym"], "description": "for 'apagar'"},
+        }, "required": ["acao"]}
+
+    async def execute(self, acao: str, data: str | None = None, hora: str | None = None, dias: int = 14,
+                      onde: str = "ambos", equipamento: str | None = None, **values: Any) -> str:
+        try:
+            day = self.day(data)
+            if acao == "ver":
+                parts = []
+                if sheet_ready():
+                    parts.append(await sheet_recent(max(1, min(int(dias or 14), 400)), self.now().date()))
+                if opengym_ready():
+                    parts.append(await opengym_recent(max(1, min(int(dias or 14), 400)), self.now().date()))
+                return "\n\n".join(parts)
+            if acao == "apagar":
+                out = []
+                if onde in ("ambos", "planilha") and sheet_ready():
+                    out.append(await sheet_remove(day))
+                if onde in ("ambos", "opengym") and opengym_ready():
+                    d = day.isoformat()
+
+                    def drop(state: dict) -> bool:
+                        days = state.get("bodyweight") or []
+                        state["bodyweight"] = [b for b in days if not (isinstance(b, dict) and b.get("d") == d)]
+                        return len(state["bodyweight"]) != len(days)
+
+                    gone = await opengym_change(drop)
+                    out.append(f"openGym: the weigh-ins of {d} {'removed' if gone else 'were not there'}.")
+                return "\n".join(out) or "Nothing configured to remove from."
+            if acao != "registrar":
+                return "acao must be 'registrar', 'ver' or 'apagar'."
+            given = {f: values[f] for f in VALUE_FIELDS if f != "equipamento" and values.get(f) not in (None, "")}
+            if not given:
+                return "No value given: pass at least one of peso_kg, gordura_pct, imc, musculo_pct, ..."
+            if "peso_kg" in given and not (20 <= _num(given["peso_kg"]) <= 400):
+                return f"{given['peso_kg']} kg doesn't look like a body weight; check the photo."
+            out = []
+            if sheet_ready():
+                row = dict(given)
+                row["equipamento"] = equipamento or "Balança"
+                out.append(await sheet_write(day, row))
+            if opengym_ready() and "peso_kg" in given:
+                at = _clean_time(hora) or (self.now().strftime("%H:%M") if day == self.now().date() else None)
+                now_ms = int(time.time() * 1000)
+                w = await opengym_change(lambda s: add_weigh_in(s, day.isoformat(), at, _num(given["peso_kg"]), now_ms))
+                out.append(f"openGym: weigh-in {_fmt(w)} on {day.isoformat()}" + (f" at {at}" if at else "")
+                           + " (openNutrition imports it from openGym).")
+            return "\n".join(out)
+        except HealthError as e:
+            return f"Couldn't do it: {e}."
+        except httpx.HTTPError as e:
+            return f"Couldn't reach the service: {e.__class__.__name__}."
+
+
+class MealPhotoTool(_HealthTool):
+    @classmethod
+    def enabled(cls, ctx: Any) -> bool:
+        return nutrition_ready()
+
+    @property
+    def name(self) -> str:
+        return "refeicao_foto"
+
+    @property
+    def description(self) -> str:
+        return ("Sends a photo of food the person sent to openNutrition's meal analysis, which names the foods, "
+                "estimates grams and matches them to its food catalogue. Use it when they want to log a meal from a "
+                "photo. It saves nothing: show them the result and save with diario(acao='adicionar') once they "
+                "agree. Pass the path exactly as the message shows it in [image: <path>]. Takes up to a minute.")
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {"type": "object", "properties": {
+            "caminho": {"type": "string", "description": "The image's path from the message's [image: <path>]"},
+        }, "required": ["caminho"]}
+
+    async def execute(self, caminho: str, **kwargs: Any) -> str:
+        path = _photo(caminho)
+        if isinstance(path, str):
+            return path
+        try:
+            return describe_analysis(await analyse_photo(path))
+        except HealthError as e:
+            return f"Couldn't analyse it: {e}."
+        except httpx.HTTPError as e:
+            return f"Couldn't reach openNutrition: {e.__class__.__name__}."
+
+
+class DiaryTool(_HealthTool):
+    @classmethod
+    def enabled(cls, ctx: Any) -> bool:
+        return nutrition_ready()
+
+    @property
+    def name(self) -> str:
+        return "diario"
+
+    @property
+    def description(self) -> str:
+        return ("The person's food diary in openNutrition. acao='buscar' searches the food catalogue (English names "
+                "work best: 'rice white cooked', 'beans pinto cooked'). acao='adicionar' saves foods to a meal: itens "
+                "with alimento_id from a search or from refeicao_foto, and gramas; with analise_id when they come "
+                "from refeicao_foto. acao='ver' shows a day's entries with their ids. acao='apagar' removes entries "
+                "by id, to fix a mistake. For a meal described in words (or a voice note), search each food, "
+                "propose the list with grams, and save only after the person agrees. Before 'apagar', say what "
+                "will be removed and wait for their yes.")
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {"type": "object", "properties": {
+            "acao": {"type": "string", "enum": ["buscar", "adicionar", "ver", "apagar"]},
+            "termo": {"type": "string", "description": "for 'buscar'"},
+            "data": {"type": "string", "description": "YYYY-MM-DD; default today"},
+            "refeicao": {"type": "string", "description": "meal id: breakfast, lunch, dinner, snacks (or one of the person's own)"},
+            "itens": {"type": "array", "description": "for 'adicionar'", "items": {"type": "object", "properties": {
+                "alimento_id": {"type": "string"}, "gramas": {"type": "number"}}, "required": ["alimento_id", "gramas"]}},
+            "analise_id": {"type": "string", "description": "for 'adicionar', when the foods come from refeicao_foto"},
+            "ids": {"type": "array", "items": {"type": "string"}, "description": "for 'apagar': entry ids from 'ver'"},
+        }, "required": ["acao"]}
+
+    async def execute(self, acao: str, termo: str | None = None, data: str | None = None,
+                      refeicao: str | None = None, itens: list | None = None, analise_id: str | None = None,
+                      ids: list | None = None, **kwargs: Any) -> str:
+        try:
+            if acao == "buscar":
+                if not termo:
+                    return "Give termo to search for."
+                found = await _on("GET", "/api/v1/foods", params={"q": termo, "pageSize": 8})
+                items = found.get("items") or found.get("foods") or (found if isinstance(found, list) else [])
+                if not items:
+                    return f"Nothing in the catalogue for '{termo}'. Try other words (in English) or a simpler name."
+                return f"Catalogue, '{termo}':\n" + "\n".join(f"- {_food_line(f)}" for f in items[:8])
+            day = self.day(data)
+            if acao == "ver":
+                d = await _on("GET", f"/api/v1/diary/{day.isoformat()}")
+                lines = [f"Diary of {day.isoformat()}:"]
+                for meal in d.get("meals") or []:
+                    entries = meal.get("entries") or []
+                    if entries:
+                        lines.append(f"{meal.get('name')} ({meal.get('id')}):")
+                        lines += [f"  - {_entry_line(e)}" for e in entries]
+                total = _kcal((d.get("total") or d.get("food") or {}))
+                if total is not None:
+                    lines.append(f"Total: {round(total)} kcal")
+                return "\n".join(lines) if len(lines) > 1 else f"Nothing in the diary on {day.isoformat()}."
+            if acao == "apagar":
+                if not ids:
+                    return "Give the entry ids to remove (from diario(acao='ver'))."
+                for entry_id in ids:
+                    await _on("DELETE", f"/api/v1/diary/entries/{entry_id}")
+                return f"Removed {len(ids)} entr{'y' if len(ids) == 1 else 'ies'} from the diary."
+            if acao != "adicionar":
+                return "acao must be 'buscar', 'adicionar', 'ver' or 'apagar'."
+            if not itens:
+                return "Give itens: [{alimento_id, gramas}, ...]."
+            slots = await meal_slots()
+            slot_ids = [s["id"] for s in slots]
+            if not refeicao or refeicao not in slot_ids:
+                return f"Say which meal: refeicao must be one of {', '.join(slot_ids) or 'breakfast, lunch, dinner, snacks'}."
+            clean = []
+            for it in itens:
+                if not isinstance(it, dict) or not it.get("alimento_id") or _num(it.get("gramas")) <= 0:
+                    return f"Each item needs alimento_id and gramas: {it}"
+                clean.append({"foodId": str(it["alimento_id"]), "amount": round(_num(it["gramas"]), 1), "unit": "g"})
+            if analise_id:
+                saved = await _on("POST", f"/api/v1/ai/analyses/{analise_id}/confirm",
+                                  body={"date": day.isoformat(), "mealSlot": refeicao, "items": clean})
+                entries = saved.get("entries") if isinstance(saved, dict) else saved
+            else:
+                entries = []
+                for it in clean:
+                    e = await _on("POST", "/api/v1/diary/entries", body={
+                        "date": day.isoformat(), "mealSlot": refeicao, "sourceKind": "search", **it})
+                    entries.append(e.get("entry") if isinstance(e, dict) and "entry" in e else e)
+            lines = [f"Saved to {refeicao} on {day.isoformat()}:"]
+            lines += [f"- {_entry_line(e)}" for e in entries or [] if isinstance(e, dict)]
+            return "\n".join(lines)
+        except HealthError as e:
+            return f"Couldn't do it: {e}."
+        except httpx.HTTPError as e:
+            return f"Couldn't reach openNutrition: {e.__class__.__name__}."

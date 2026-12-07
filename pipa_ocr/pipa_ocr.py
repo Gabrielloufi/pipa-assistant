@@ -77,10 +77,12 @@ class ImageTextTool(Tool):
 
     @property
     def description(self) -> str:
-        return ("Reads the text in an image the person sent (a receipt, a document, a screenshot, a sign) "
-                "with OCR on this machine. Pass the path exactly as the message shows it in "
-                "[image: <path>]. Use it when they ask what an image says, and for exact numbers and codes "
-                "even if you can see the image. OCR can misread characters: say so when it looks garbled.")
+        return ("Reads the printed text in an image the person sent (a receipt, a document, a screenshot, a "
+                "sign, a food label) with OCR on this machine. Pass the path exactly as the message shows it in "
+                "[image: <path>]. Use it when they ask what an image says, and for exact numbers and codes in "
+                "printed text even if you can see the image. Not for photos of food, and not for digital displays "
+                "such as a scale's: OCR can't read those, look at the photo instead. OCR can misread characters: "
+                "say so when it looks garbled.")
 
     @property
     def parameters(self) -> dict[str, Any]:

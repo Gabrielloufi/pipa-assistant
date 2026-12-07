@@ -99,9 +99,11 @@ fi
 "$VENV/bin/nanobot" --version
 # PiPA's nanobot plugins: the time on every turn (nanobot doesn't give it), Google
 # Calendar (its tools load only once its authorization is in the secrets), the link
-# catalog, the TV remote (its tools load only where couchPie's kiosk is installed), and
-# OCR for images people send (loads only where tesseract is installed)
-for plugin in pipa_clock pipa_calendar pipa_links pipa_tv pipa_ocr; do
+# catalog, the TV remote (its tools load only where couchPie's kiosk is installed),
+# OCR for images people send (loads only where tesseract is installed), and the health
+# log: weigh-ins to a spreadsheet and openGym, meals to openNutrition (each part loads only
+# once configured, see README.md)
+for plugin in pipa_clock pipa_calendar pipa_links pipa_tv pipa_ocr pipa_saude; do
     "$VENV/bin/pip" install -q --no-deps --force-reinstall "$HERE/$plugin"
 done
 # pipa-stt talks Wyoming to the speech-to-text server
@@ -156,6 +158,7 @@ echo "== Services"
 install -D -m 755 "$HERE/pipa-bridge" "$HOME/.local/bin/pipa-bridge"
 install -D -m 755 "$HERE/pipa-llm-log" "$HOME/.local/bin/pipa-llm-log"
 install -D -m 755 "$HERE/pipa-google-auth" "$HOME/.local/bin/pipa-google-auth"
+install -D -m 755 "$HERE/pipa-opennutrition-login" "$HOME/.local/bin/pipa-opennutrition-login"
 install -D -m 755 "$HERE/pipa-stt" "$HOME/.local/bin/pipa-stt"
 if [ -n "$PROFILE" ]; then
     # Only this person's gateway and log; the voice services and the bridge are the main PiPA's
