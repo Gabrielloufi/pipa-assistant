@@ -233,6 +233,11 @@ The `pipa_saude` plugin gives PiPA three tools. Each part loads only when it is 
   to a meal (the photo analysis's or ones found by name, e.g. from a voice note) and supplements
   to the day (in grams or servings), see a day, remove entries. The meal can be named the way
   people say it in Portuguese: "lanche da manhã" is snacks, "janta" is dinner.
+  - A dish that isn't in the catalogue (a restaurant or delivery meal) is built from its parts:
+    `calcular` adds them up without saving, and `adicionar` with `prato` saves them as one
+    openNutrition recipe (it calculates the nutrients) and logs it marked as an estimate.
+    `buscar` finds the saved dishes, so the same order next time is one step. PiPA's own web
+    search (nanobot's DuckDuckGo) helps when a chain publishes its nutrition or portion sizes.
   - `PIPA_OPENNUTRITION_URL` (e.g. `http://127.0.0.1:8320`) and a session made with
     `pipa-opennutrition-login CODE`, the code from openNutrition's "sign in on another device".
     openNutrition's API tokens only read, so this is a full session of your account.

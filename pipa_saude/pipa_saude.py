@@ -472,6 +472,11 @@ _ENTRY_TEXT: dict[str, str] = {}
 # supplements shown, by full id: 'adicionar' and 'apagar' pick the endpoint from it
 _KIND: dict[str, str] = {}
 _SUPP: dict[str, dict] = {}
+# Foods and saved dishes (openNutrition recipes) shown, by full id, for 'calcular' and 'adicionar'
+_FOODS: dict[str, dict] = {}
+_RECIPES: dict[str, dict] = {}
+# Shown by 'calcular': energy and the three macros, per item and in total
+MACROS = [("energy", "kcal"), ("protein", "g protein"), ("carbohydrate", "g carbs"), ("fat", "g fat")]
 
 DRINKS = "drinks"
 # The person says the meal in Portuguese, and a snack has many names ("lanche da manhã", "pós-treino").
@@ -531,7 +536,46 @@ def _food_line(f: dict) -> str:
     energy = f", {round(kcal)} kcal/{per}" if kcal is not None else ""
     name = str(f.get("name") or "")
     raw = " [RAW/DRY]" if RAW.search(name) and GRAIN.search(name) else ""
+    if f.get("id"):
+        _FOODS[str(f["id"])] = f
     return f"[{_short(f.get('id'))}] {name}{brand}{energy}{raw}"
+
+
+def _recipe_weight(r: dict) -> float:
+    n = r.get("nutrition") or {}
+    return _num(n.get("weightG") or n.get("rawWeightG"))
+
+
+def _recipe_line(r: dict) -> str:
+    full = str(r.get("id") or "")
+    _KIND[full], _RECIPES[full] = "recipe", r
+    total = (r.get("nutrition") or {}).get("total") or {}
+    grams = _recipe_weight(r)
+    kcal = _kcal(total)
+    size = f"{_fmt(round(grams))} g" if grams else "1 portion"
+    return f"[{_short(full)}] saved dish {r.get('name')}: {size}" + (f", {round(kcal)} kcal" if kcal is not None else "")
+
+
+async def _food(ref: str) -> dict:
+    f = _FOODS.get(ref)
+    if not f or not isinstance(f.get("nutrients"), dict):
+        data = await _on("GET", f"/api/v1/foods/{ref}")
+        f = data.get("food") if isinstance(data, dict) and "food" in data else data
+        _FOODS[ref] = f
+    return f
+
+
+def _per_grams(f: dict, grams: float) -> dict[str, float] | None:
+    """Nutrients in these grams of a food given per 100 g (or 100 ml, taken as grams); None for a
+    food given per serving, which has no weight to scale."""
+    if (f.get("basisUnit") or "g") not in ("g", "ml"):
+        return None
+    n = f.get("nutrients") or {}
+    return {code: _num(n.get(code)) * grams / 100 for code, _ in MACROS if isinstance(n.get(code), (int, float))}
+
+
+def _macros(n: dict[str, float]) -> str:
+    return ", ".join(f"{_fmt(round(n[code]))} {label}" for code, label in MACROS if code in n)
 
 
 def _entry_line(e: dict) -> str:
@@ -600,8 +644,14 @@ def _fresh(row: dict, minutes: int) -> bool:
 def _recent_twins(entries: list[dict], slot: str, minutes: int = 20) -> set[tuple[str, float]]:
     """(food, grams) already saved to this meal in the last minutes: sending the same list again,
     after an error or a retry, must not save it twice."""
-    return {(str(e["foodId"]), round(_num(e.get("amount")), 1)) for e in entries
-            if e.get("mealSlot") == slot and e.get("foodId") and _fresh(e, minutes)}
+    twins = set()
+    for e in entries:
+        if e.get("mealSlot") == slot and _fresh(e, minutes):
+            amount = round(_num(e.get("amount")), 1)
+            for key in (e.get("foodId"), e.get("recipeId"), f"name:{_norm(e.get('name') or '')}"):
+                if key:
+                    twins.add((str(key), amount))
+    return twins
 
 
 def _recent_doses(intakes: list[dict], minutes: int = 20) -> set[tuple[str, float]]:
@@ -839,49 +889,56 @@ class DiaryTool(_HealthTool):
 
     @property
     def description(self) -> str:
-        return ("The person's food diary in openNutrition, foods and supplements. acao='buscar' searches the food "
-                "catalogue and the supplements (English names work best for foods: 'rice white cooked', 'beans pinto "
-                "cooked'; supplements also by their Portuguese name: 'creatina', 'whey', 'inulina'). "
-                "acao='adicionar' saves foods to a meal and supplements to the day, all in one call: itens with "
-                "alimento_id (the 8-character id in brackets, from a search or from refeicao_foto) and gramas; for a "
-                "supplement gramas or porcoes (servings, e.g. 1 scoop); with analise_id when the foods come from "
-                "refeicao_foto. If it answers that nothing was saved, fix the item it names and send the list again; "
-                "if it says some were saved, never send those again. acao='ver' shows a day's entries and supplements "
-                "with their ids. acao='apagar' removes them by id, to fix a mistake. For a meal described in words (or "
-                "a voice note), search each item, propose the list with grams, and save only after the person agrees. "
-                "Before 'apagar', say what will be removed and wait for their yes.")
+        return ("The person's food diary in openNutrition: foods, saved dishes and supplements. acao='buscar' searches "
+                "the catalogue (English names work best for foods: 'rice white cooked', 'chicken breast breaded "
+                "fried'), the dishes saved before and the supplements (also by Portuguese name: 'creatina', 'whey'). "
+                "acao='calcular' adds up itens (alimento_id + gramas) per item and in total, saving nothing: use it "
+                "for a dish that isn't in the catalogue (a restaurant or delivery meal), built from its parts. "
+                "acao='adicionar' saves, all in one call: itens with alimento_id (the 8-character id in brackets, from "
+                "a search or from refeicao_foto) and gramas, or porcoes for a supplement or a saved dish; analise_id "
+                "when they come from refeicao_foto; prato (a name) to save the foods as one dish, marked as an "
+                "estimate, that 'buscar' finds next time. If it answers that nothing was saved, fix the item it names "
+                "and send the list again; if it says some were saved, never send those again. acao='ver' shows a "
+                "day's entries and supplements with their ids. acao='apagar' removes them by id. Save or remove only "
+                "after the person agrees to exactly that.")
 
     @property
     def parameters(self) -> dict[str, Any]:
         return {"type": "object", "properties": {
-            "acao": {"type": "string", "enum": ["buscar", "adicionar", "ver", "apagar"]},
+            "acao": {"type": "string", "enum": ["buscar", "calcular", "adicionar", "ver", "apagar"]},
             "termo": {"type": "string", "description": "for 'buscar'"},
             "data": {"type": "string", "description": "YYYY-MM-DD; default today"},
             "refeicao": {"type": "string", "description": "the meal, as the person says it or its id: café da manhã "
                          "(breakfast), almoço (lunch), janta/jantar (dinner), any lanche (snacks: lanche da manhã, da "
                          "tarde, pré/pós-treino), bebidas (drinks). Not needed when only supplements are added"},
-            "itens": {"type": "array", "description": "for 'adicionar'", "items": {"type": "object", "properties": {
+            "itens": {"type": "array", "description": "for 'calcular' and 'adicionar'", "items": {"type": "object", "properties": {
                 "alimento_id": {"type": "string"}, "gramas": {"type": "number"},
-                "porcoes": {"type": "number", "description": "supplements only: servings, instead of gramas"}},
+                "porcoes": {"type": "number", "description": "for a supplement or a saved dish: servings, instead of gramas"}},
                 "required": ["alimento_id"]}},
             "analise_id": {"type": "string", "description": "for 'adicionar', when the foods come from refeicao_foto"},
+            "prato": {"type": "string", "description": "for 'adicionar': save the foods as one dish with this name "
+                      "(e.g. 'PF médio Cumbuca, frango crocante'); the same name again updates that dish"},
+            "nota": {"type": "string", "description": "for 'adicionar' with prato: where the estimate came from"},
             "ids": {"type": "array", "items": {"type": "string"}, "description": "for 'apagar': ids from 'ver'"},
         }, "required": ["acao"]}
 
     async def execute(self, acao: str, termo: str | None = None, data: str | None = None,
                       refeicao: str | None = None, itens: list | None = None, analise_id: str | None = None,
-                      ids: list | None = None, **kwargs: Any) -> str:
+                      ids: list | None = None, prato: str | None = None, nota: str | None = None,
+                      **kwargs: Any) -> str:
         try:
             if acao == "buscar":
                 return await self.search(termo)
+            if acao == "calcular":
+                return await self.estimate(itens)
             day = self.day(data)
             if acao == "ver":
                 return self.show(day, await _on("GET", f"/api/v1/diary/{day.isoformat()}"))
             if acao == "apagar":
                 return await self.remove(ids)
             if acao != "adicionar":
-                return "acao must be 'buscar', 'adicionar', 'ver' or 'apagar'."
-            return await self.add(day, refeicao, itens, analise_id)
+                return "acao must be 'buscar', 'calcular', 'adicionar', 'ver' or 'apagar'."
+            return await self.add(day, refeicao, itens, analise_id, (prato or "").strip()[:120], nota)
         except HealthError as e:
             return f"Couldn't do it: {e}."
         except httpx.HTTPError as e:
@@ -893,12 +950,57 @@ class DiaryTool(_HealthTool):
         found = await _on("GET", "/api/v1/foods", params={"q": termo, "pageSize": 8})
         foods = found.get("items") or found.get("foods") or (found if isinstance(found, list) else [])
         supps = (await _on("GET", "/api/v1/supplements", params={"q": termo, "pageSize": 5})).get("items") or []
-        if not foods and not supps:
-            return (f"Nothing in the food catalogue or the supplements for '{termo}'. Try other words (foods in "
-                    "English) or a simpler name.")
-        lines = [f"Catalogue, '{termo}':"] + [f"- {_food_line(f)}" for f in foods[:8]]
+        words = [w for w in _norm(termo).split() if len(w) > 2]
+        dishes = [r for r in (await _on("GET", "/api/v1/recipes")).get("items") or []
+                  if words and all(w in _norm(r.get("name") or "") for w in words)]
+        if not foods and not supps and not dishes:
+            return (f"Nothing in the food catalogue, the saved dishes or the supplements for '{termo}'. Try other "
+                    "words (foods in English) or a simpler name.")
+        lines = []
+        if dishes:
+            lines += ["Saved dishes:"] + [f"- {_recipe_line(r)}" for r in dishes[:5]]
+        lines += [f"Catalogue, '{termo}':"] + [f"- {_food_line(f)}" for f in foods[:8]]
         if supps:
             lines += ["Supplements:"] + [f"- {_supp_line(s)}" for s in supps[:5]]
+        return "\n".join(lines)
+
+    @staticmethod
+    async def estimate(itens: list | None) -> str:
+        if not itens:
+            return "Give itens: [{alimento_id, gramas}, ...]."
+        lines, total, weight, bad, gaps = [], {}, 0.0, [], []
+        for n, it in enumerate(itens, 1):
+            it = it if isinstance(it, dict) else {"alimento_id": it}
+            ref, grams = _resolve(it.get("alimento_id")), _num(it.get("gramas"))
+            if not ref or grams <= 0 or _KIND.get(ref) == "supplement":
+                bad.append(f"item {n} ({it.get('alimento_id')}: needs a food or dish id and gramas)")
+                continue
+            if _KIND.get(ref) == "recipe":
+                r = _RECIPES[ref]
+                w, tot = _recipe_weight(r), (r.get("nutrition") or {}).get("total") or {}
+                part = {c: _num(tot[c]) * grams / w for c, _ in MACROS if isinstance(tot.get(c), (int, float))} if w else None
+                name = r.get("name")
+            else:
+                f = await _food(ref)
+                part, name = _per_grams(f, grams), f.get("name")
+            if part is None:
+                bad.append(f"item {n} ({name}: given per serving, not per 100 g; search for another)")
+                continue
+            if "energy" not in part:
+                gaps.append(str(name))
+            for c, v in part.items():
+                total[c] = total.get(c, 0.0) + v
+            weight += grams
+            lines.append(f"- [{ref[:8]}] {name}, {_fmt(round(grams))} g: {_macros(part)}")
+        if bad:
+            return "Can't add these up: " + "; ".join(bad) + "."
+        lines.insert(0, "Estimate from the catalogue (nothing saved):")
+        lines.append(f"Total, {_fmt(round(weight))} g: {_macros(total)}")
+        if gaps:
+            lines.append("No energy data for: " + ", ".join(gaps) + "; the total is missing them.")
+        lines.append("The grams are the guess: tell the person the parts, the grams, the total and what is uncertain "
+                     "(oil in fried food, the size of the portion). Save only after their yes, with "
+                     "diario(acao='adicionar', prato='<short name>', refeicao=..., itens=<the same list>).")
         return "\n".join(lines)
 
     @staticmethod
@@ -943,7 +1045,26 @@ class DiaryTool(_HealthTool):
         return "Removed from the diary:\n" + "\n".join(f"- {r}" for r in removed)
 
     @staticmethod
-    async def add(day: date, refeicao: str | None, itens: list | None, analise_id: str | None) -> str:
+    async def save_dish(name: str, foods: list[dict]) -> dict:
+        """The foods as one openNutrition recipe (it calculates the nutrients); a dish of the same
+        name is updated rather than saved twice."""
+        body = {"name": name, "servings": 1, "notes": "Estimated by PiPA",
+                "ingredients": [{"foodId": f["foodId"], "amount": f["amount"], "unit": "g"} for f in foods]}
+        same = [r for r in (await _on("GET", "/api/v1/recipes")).get("items") or []
+                if _norm(r.get("name") or "") == _norm(name)]
+        if same:
+            saved = await _on("PUT", f"/api/v1/recipes/{same[0]['id']}", body=body)
+        else:
+            saved = await _on("POST", "/api/v1/recipes", body=body)
+        recipe = saved.get("recipe") if isinstance(saved, dict) and "recipe" in saved else saved
+        if not recipe.get("nutrition"):
+            recipe = (await _on("GET", f"/api/v1/recipes/{recipe['id']}")).get("recipe") or recipe
+        _recipe_line(recipe)
+        return recipe
+
+    @staticmethod
+    async def add(day: date, refeicao: str | None, itens: list | None, analise_id: str | None,
+                  prato: str = "", nota: str | None = None) -> str:
         if not itens:
             return "Give itens: [{alimento_id, gramas}, ...]."
         # Check the whole list before saving any of it
@@ -962,6 +1083,15 @@ class DiaryTool(_HealthTool):
                     continue
                 doses.append({"supplementId": ref, "servings": round(servings, 3)})
                 continue
+            if ref and _KIND.get(ref) == "recipe":
+                r = _RECIPES[ref]
+                grams = _num(it.get("gramas")) or _num(it.get("porcoes")) * _recipe_weight(r)
+                if prato or grams <= 0:
+                    bad.append(f"item {n} ({r.get('name')}: " + ("a saved dish can't go inside another dish"
+                               if prato else "give gramas, or porcoes of the whole dish") + ")")
+                    continue
+                foods.append({"recipeId": ref, "amount": round(grams, 1), "unit": "g"})
+                continue
             grams = _num(it.get("gramas"))
             if not ref or grams <= 0:
                 bad.append(f"item {n} ({it.get('alimento_id')})")
@@ -970,6 +1100,8 @@ class DiaryTool(_HealthTool):
         if bad:
             return ("Nothing saved. Not an id from a search or from refeicao_foto, or no amount: "
                     + "; ".join(bad) + ". Use the 8-character ids in brackets and send the whole list again.")
+        if prato and not foods:
+            return "Nothing saved: prato needs the dish's foods in itens, with gramas."
         slot = None
         if foods:
             slots = await meal_slots()
@@ -986,22 +1118,37 @@ class DiaryTool(_HealthTool):
         rows += (existing.get("drinks") or {}).get("entries") or []
         twins = _recent_twins(rows, slot) if slot else set()
         taken = _recent_doses(existing.get("supplementIntakes") or [])
-        fresh_foods = [it for it in foods if (it["foodId"], it["amount"]) not in twins]
         fresh_doses = [d for d in doses if (d["supplementId"], d["servings"]) not in taken]
-        skipped = len(foods) + len(doses) - len(fresh_foods) - len(fresh_doses)
+        if prato:
+            weight = round(sum(f["amount"] for f in foods), 1)
+            dup = (f"name:{_norm(prato)}", weight) in twins
+            fresh_foods = [] if dup else foods
+        else:
+            fresh_foods = [it for it in foods if (it.get("foodId") or it.get("recipeId"), it["amount"]) not in twins]
+        skipped = (len(foods) - len(fresh_foods) if not prato else (1 if not fresh_foods else 0)) \
+            + len(doses) - len(fresh_doses)
 
         entries, logged, failed = [], [], None
-        if fresh_foods and analysis:
+        if fresh_foods and prato:
+            dish = await DiaryTool.save_dish(prato, fresh_foods)
+            weight = _recipe_weight(dish) or round(sum(f["amount"] for f in fresh_foods), 1)
+            e = await _on("POST", "/api/v1/diary/entries", body={
+                "date": day.isoformat(), "mealSlot": slot, "sourceKind": "recipe", "recipeId": dish["id"],
+                "amount": round(weight, 1), "unit": "g", "estimated": True, "aiAnalysisId": analysis,
+                "note": (nota or "").strip()[:500] or None})
+            entries.append(e.get("entry") if isinstance(e, dict) and "entry" in e else e)
+        elif fresh_foods and analysis and all(it.get("foodId") for it in fresh_foods):
             saved = await _on("POST", f"/api/v1/ai/analyses/{analysis}/confirm",
                               body={"date": day.isoformat(), "mealSlot": slot, "items": fresh_foods})
             entries = (saved.get("entries") if isinstance(saved, dict) else saved) or []
         else:
             for it in fresh_foods:
+                kind = "recipe" if it.get("recipeId") else "search"
                 try:
                     e = await _on("POST", "/api/v1/diary/entries", body={
-                        "date": day.isoformat(), "mealSlot": slot, "sourceKind": "search", **it})
+                        "date": day.isoformat(), "mealSlot": slot, "sourceKind": kind, **it})
                 except HealthError as err:
-                    failed = f"{it['foodId'][:8]} ({err})"
+                    failed = f"{(it.get('foodId') or it.get('recipeId'))[:8]} ({err})"
                     break
                 entries.append(e.get("entry") if isinstance(e, dict) and "entry" in e else e)
         if not failed:
@@ -1017,6 +1164,8 @@ class DiaryTool(_HealthTool):
         if entries:
             lines.append(f"Saved to {meal_label(slot)} on {day.isoformat()}:")
             lines += [f"- {_entry_line(e)}" for e in entries if isinstance(e, dict)]
+            if prato:
+                lines.append(f"The dish '{prato}' is saved too: diario(acao='buscar', termo=...) finds it next time.")
         if logged:
             lines.append(f"Supplements logged on {day.isoformat()}:")
             lines += [f"- {_intake_line(i)}" for i in logged if isinstance(i, dict)]
