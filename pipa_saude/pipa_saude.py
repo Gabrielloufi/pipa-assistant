@@ -14,7 +14,8 @@ Each part loads only when it is configured, through the environment (secrets.env
               ...REFRESH_TOKEN). Columns are found by their header in row 1: DATA, PESO,
               GORDURA, IMC, MÚSCULO, TMB, GORDURA VISCERAL, IDADE CORPORAL, EQUIPAMENTO.
   openGym     PIPA_OPENGYM_URL and a scoped API token (Body weight: Change directly) in
-              PIPA_OPENGYM_TOKEN_FILE (default ~/.config/pipa/opengym.token).
+              PIPA_OPENGYM_TOKEN, else in PIPA_OPENGYM_TOKEN_FILE (default
+              ~/.config/pipa/opengym.token).
   openNutrition  PIPA_OPENNUTRITION_URL and a session in PIPA_OPENNUTRITION_SESSION_FILE
               (default ~/.config/pipa/opennutrition.session), made with pipa-opennutrition-login
               from a "sign in another device" code. openNutrition's tokens only read, so this is a
@@ -283,15 +284,24 @@ async def sheet_remove(day: date) -> str:
 # ---------------------------------------------------------------- openGym
 
 def opengym_ready() -> bool:
-    return bool(os.environ.get("PIPA_OPENGYM_URL")) and _opengym_token_file().is_file()
+    return bool(os.environ.get("PIPA_OPENGYM_URL")) and bool(_opengym_token())
 
 
 def _opengym_token_file() -> Path:
     return Path(os.environ.get("PIPA_OPENGYM_TOKEN_FILE") or "~/.config/pipa/opengym.token").expanduser()
 
 
+def _opengym_token() -> str:
+    """PIPA_OPENGYM_TOKEN (secrets.env, where openGym's MCP in nanobot reads it too), else the file."""
+    token = os.environ.get("PIPA_OPENGYM_TOKEN", "").strip()
+    if token:
+        return token
+    path = _opengym_token_file()
+    return path.read_text().strip() if path.is_file() else ""
+
+
 async def _opengym(method: str, body: dict | None = None) -> tuple[int, dict]:
-    token = _opengym_token_file().read_text().strip()
+    token = _opengym_token()
     url = os.environ["PIPA_OPENGYM_URL"].rstrip("/") + "/api/token/data"
     async with httpx.AsyncClient(timeout=20) as client:
         r = await client.request(method, url, json=body, headers={"Authorization": f"Bearer {token}"})
