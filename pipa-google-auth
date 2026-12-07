@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Authorizes PiPA to use your Google Calendar. Run it once, on a computer with a browser.
 
-  pipa-google-auth CLIENT_JSON OUT_FILE [--port 8766]
+  pipa-google-auth CLIENT_JSON OUT_FILE [--sheets] [--port 8766]
 
 CLIENT_JSON is the "Desktop app" OAuth client downloaded from Google Cloud (see README.md).
 It prints a link: open it in the browser on the same computer, choose your account and allow
@@ -12,6 +12,10 @@ It never prints the token.
 
 The access asked for is calendar.events.owned: see, create, change and delete events on
 calendars you own. PiPA's tools only read and add; nothing else in your Google account.
+With --sheets it also asks for spreadsheets: see and change your Google Sheets, so PiPA can add
+rows to the spreadsheet you name in its config (it touches no other). Google keeps one
+authorization per app, so this one replaces the calendar-only one: put the new
+GOOGLE_REFRESH_TOKEN in secrets.env.
 Revoke it at any time: myaccount.google.com > Security > third-party apps and services.
 """
 
@@ -27,7 +31,8 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-SCOPE = "https://www.googleapis.com/auth/calendar.events.owned"
+CALENDAR = "https://www.googleapis.com/auth/calendar.events.owned"
+SHEETS = "https://www.googleapis.com/auth/spreadsheets"
 WAIT_S = 900
 
 
@@ -36,8 +41,10 @@ def main():
     parser.add_argument("client_json")
     parser.add_argument("out_file")
     parser.add_argument("--port", type=int, default=8766)
+    parser.add_argument("--sheets", action="store_true", help="also ask for Google Sheets")
     args = parser.parse_args()
     client_json, out_file, port = args.client_json, args.out_file, args.port
+    scopes = [CALENDAR] + ([SHEETS] if args.sheets else [])
     client = json.load(open(client_json))
     client = client.get("installed") or client.get("web") or {}
     if not client.get("client_id"):
@@ -49,7 +56,7 @@ def main():
     redirect = f"http://127.0.0.1:{port}/"
     link = client.get("auth_uri", "https://accounts.google.com/o/oauth2/auth") + "?" + urllib.parse.urlencode({
         "client_id": client["client_id"], "redirect_uri": redirect, "response_type": "code",
-        "scope": SCOPE, "access_type": "offline", "prompt": "consent", "state": state,
+        "scope": " ".join(scopes), "access_type": "offline", "prompt": "consent", "state": state,
         "code_challenge": challenge, "code_challenge_method": "S256"})
 
     result = {}
@@ -62,7 +69,8 @@ def main():
                 return
             result.update({k: v[0] for k, v in query.items()})
             ok = "code" in result
-            page = ("Pronto: a PiPA tem acesso à sua agenda. Pode fechar esta aba." if ok else
+            what = "à sua agenda e às suas planilhas" if args.sheets else "à sua agenda"
+            page = (f"Pronto: a PiPA tem acesso {what}. Pode fechar esta aba." if ok else
                     f"O Google não autorizou: {result.get('error', '?')}. Pode fechar esta aba.")
             body = f"<!doctype html><meta charset=utf-8><p style='font:18px sans-serif'>{page}</p>".encode()
             self.send_response(200)
@@ -94,9 +102,11 @@ def main():
             tokens = json.load(response)
     except urllib.error.HTTPError as err:
         sys.exit(f"Google refused the code: {err.read().decode()[:300]}")
-    if SCOPE not in tokens.get("scope", "").split():
-        sys.exit("Calendar access wasn't granted (its box was unchecked on Google's page); run again "
-                 "and leave it checked.")
+    granted = tokens.get("scope", "").split()
+    missing = [s.rsplit("/", 1)[-1] for s in scopes if s not in granted]
+    if missing:
+        sys.exit(f"Access to {', '.join(missing)} wasn't granted (its box was unchecked on Google's "
+                 "page); run again and leave every box checked.")
     if not tokens.get("refresh_token"):
         sys.exit("Google sent no refresh token; remove PiPA's access in your Google account and run again.")
 

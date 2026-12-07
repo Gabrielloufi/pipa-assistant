@@ -157,6 +157,13 @@ The authorization is your own Google Cloud app. It's free and takes a few minute
 
 To revoke the access, go to your Google account > Security > third-party apps and services.
 
+**Google Sheets (optional).** For PiPA to add rows to a spreadsheet (a weight log, say): enable
+the **Google Sheets API** in the same project, add the scope
+`https://www.googleapis.com/auth/spreadsheets` in **Data access**, and authorize again with
+`./pipa-google-auth client_secret_XXXX.json google.env --sheets`. That scope covers all your
+spreadsheets, since Google has no narrower one for a sheet that already exists; PiPA only
+writes to the one in its config. The new refresh token replaces the old one in `secrets.env`.
+
 ### Voice notes
 
 nanobot transcribes Telegram voice notes by sending them to an OpenAI-style
