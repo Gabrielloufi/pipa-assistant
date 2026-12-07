@@ -245,6 +245,17 @@ The `pipa_saude` plugin gives PiPA three tools. Each part loads only when it is 
     as `AI_PROVIDER=openai-compatible` with `OPENAI_COMPAT_BASE_URL=http://<pc>:8080/v1` and a
     vision model; turn its thinking off (`reasoning = off` in its preset), or a photo takes
     half a minute longer.
+- **`ajuda_claude`** (optional, the one exception to local models): when `refeicao_foto` can't
+  make out a meal (it failed, saw no food, wasn't sure of a part or found nothing for it) or
+  the person says it got the meal wrong, PiPA can send that photo, and up to two more such as
+  the order, to Claude through Anthropic's API. Claude answers with the parts, grams and
+  catalogue search terms, never calories; PiPA then searches, calculates and asks as usual.
+  - `ANTHROPIC_API_KEY` in `secrets.env` turns it on; without it the tool doesn't exist.
+  - Only for a photo `refeicao_foto` analysed in the last 30 minutes, at most
+    `PIPA_CLAUDE_MAX_PER_DAY` calls a day (default 5), with `PIPA_CLAUDE_MODEL` (default
+    `claude-opus-5-5`, with Anthropic's server-side fallback on a refusal).
+  - Every call is logged, without the image, to `~/.local/state/pipa/claude-calls.jsonl`:
+    tokens, estimated cost in US$ and Claude's answer.
 
 PiPA asks before it writes or removes anything (SOUL.md says so, and the tool descriptions too).
 

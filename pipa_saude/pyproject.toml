@@ -5,13 +5,16 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "pipa-saude"
 version = "0.1.0"
-description = "nanobot plugin: weigh-ins to a Google Sheet and openGym, meals to openNutrition's diary"
+description = "nanobot plugin: weigh-ins to a Google Sheet and openGym, meals to openNutrition's diary, Claude as the fallback for a meal"
 requires-python = ">=3.11"
+# Pillow and anthropic come with nanobot; listed because ajuda_claude uses them
+dependencies = ["anthropic", "pillow"]
 
 [project.entry-points."nanobot.tools"]
 medidas = "pipa_saude:MeasurementsTool"
 refeicao_foto = "pipa_saude:MealPhotoTool"
 diario = "pipa_saude:DiaryTool"
+ajuda_claude = "pipa_saude:ClaudeHelpTool"
 
 [tool.setuptools]
 py-modules = ["pipa_saude"]
