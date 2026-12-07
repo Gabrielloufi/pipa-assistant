@@ -445,13 +445,18 @@ def _kcal(nutrients: Any) -> float | None:
     return None
 
 
+RAW = re.compile(r"\b(raw|dry|dried|uncooked|unprepared|flour|powder)\b", re.I)
+
+
 def _food_line(f: dict) -> str:
     kcal = _kcal(f.get("nutrients"))
     basis = f.get("basisUnit") or "g"
     per = "100 g" if basis == "g" else "100 ml" if basis == "ml" else "serving"
     brand = f" ({f['brand']})" if f.get("brand") else ""
     energy = f", {round(kcal)} kcal/{per}" if kcal is not None else ""
-    return f"[{f.get('id')}] {f.get('name')}{brand}{energy}"
+    # the catalogue is mostly raw foods: a raw match for a cooked food counts 2-3x the energy
+    raw = " [RAW/DRY]" if RAW.search(str(f.get("name") or "")) else ""
+    return f"[{f.get('id')}] {f.get('name')}{brand}{energy}{raw}"
 
 
 def _entry_line(e: dict) -> str:
@@ -522,7 +527,9 @@ def describe_analysis(a: dict) -> str:
     if result.get("uncertainties"):
         lines.append("Uncertain: " + "; ".join(result["uncertainties"]))
     lines.append("Nothing is saved yet. Show the person the foods and grams, fix what they correct, and "
-                 "only after they agree save with diario(acao='adicionar', analise_id=..., itens=[...]).")
+                 "only after they agree save with diario(acao='adicionar', analise_id=..., itens=[...]). "
+                 "Never save a RAW/DRY grain, legume or pasta (rice, beans, lentils, pasta, oats) for a cooked one: it "
+                 "counts 2-3x the energy; say the catalogue lacks the cooked one. Raw vegetables are fine.")
     return "\n".join(lines)
 
 
