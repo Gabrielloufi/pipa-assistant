@@ -229,8 +229,10 @@ The `pipa_saude` plugin gives PiPA three tools. Each part loads only when it is 
   exercise, change a routine, log a session. All 16 would add ~9.3k tokens to every request.
 - **`refeicao_foto`**: sends a meal photo to openNutrition's own photo analysis, which names
   the foods, estimates grams and matches them to its catalogue. It saves nothing.
-- **`diario`**: openNutrition's food diary: search the catalogue, add foods to a meal (the
-  photo analysis's or ones found by name, e.g. from a voice note), see a day, remove entries.
+- **`diario`**: openNutrition's food diary: search the catalogue and the supplements, add foods
+  to a meal (the photo analysis's or ones found by name, e.g. from a voice note) and supplements
+  to the day (in grams or servings), see a day, remove entries. The meal can be named the way
+  people say it in Portuguese: "lanche da manhã" is snacks, "janta" is dinner.
   - `PIPA_OPENNUTRITION_URL` (e.g. `http://127.0.0.1:8320`) and a session made with
     `pipa-opennutrition-login CODE`, the code from openNutrition's "sign in on another device".
     openNutrition's API tokens only read, so this is a full session of your account.
