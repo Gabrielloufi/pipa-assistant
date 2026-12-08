@@ -1652,7 +1652,8 @@ class DiaryTool(_HealthTool):
             return NOT_ANSWERED.replace("saved", "removed")
         if answer == "new":
             return ("NOT REMOVED YET. Ask the person if they want exactly these removed:\n"
-                    + "\n".join(f"- {_ENTRY_TEXT.get(ref, ref[:8])}" for ref in dict.fromkeys(full))
+                    + "\n".join(f"- [{ref[:8]}] {_ENTRY_TEXT.get(ref, '')}"
+                                + (f" ({_ENTRY_DAY[ref]})" if ref in _ENTRY_DAY else "") for ref in dict.fromkeys(full))
                     + "\nRemove only when they say yes in their next message: then call diario(acao='apagar') "
                     "again with the same ids.")
         removed = []
