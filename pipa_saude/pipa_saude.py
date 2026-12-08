@@ -1493,6 +1493,11 @@ class DiaryTool(_HealthTool):
                     + "; ".join(bad) + ". Use the 8-character ids in brackets and send the whole list again.")
         if prato and not foods:
             return "Nothing saved: prato needs the dish's foods in itens, with gramas."
+        # 2026-12-08: the model passed prato='almoço' for 16 g of chocolate, which would have saved
+        # a dish called "almoço"
+        if prato and (len(foods) < 2 or meal_id(prato, await meal_slots())):
+            return ("Nothing saved: prato is the name of a dish made of several foods (a restaurant meal, a "
+                    "recipe), not of a meal or a single food. Leave prato out and send the same itens again.")
         slot = None
         if foods:
             slots = await meal_slots()
@@ -1592,7 +1597,8 @@ class ClaudeHelpTool(_HealthTool):
 
     @property
     def description(self) -> str:
-        return ("Asks Claude (Anthropic's model, outside the house) for help identifying food, a few times a day. "
+        return ("Asks Claude (Anthropic's model, outside the house) for help identifying food, a few times a day; "
+                "only food, never other questions, even when the person says 'pergunta pro Claude'. "
                 "A photo (caminho): only after refeicao_foto on it failed, wasn't sure, or the person said it got the "
                 "meal wrong; it answers with the parts, grams and catalogue search terms. A food told in words "
                 "(produto, e.g. 'chocolate ao leite Milka'): only after two diario searches didn't find it; it "
@@ -1622,8 +1628,9 @@ class ClaudeHelpTool(_HealthTool):
             return await self.photo(caminho, motivo, contexto, outras_fotos, pessoa_disse_errado)
         if produto and produto.strip():
             return await self.product(produto.strip(), motivo, contexto)
-        return ("Give caminho (a photo refeicao_foto analysed) or produto (a food told in words that diario "
-                "searches didn't find).")
+        return ("Not sent: ajuda_claude only identifies food: give caminho (a photo refeicao_foto analysed) or "
+                "produto (a food told in words that diario searches didn't find). For anything else, even when the "
+                "person says 'pergunta pro Claude', answer it yourself.")
 
     def _limit_reached(self) -> str:
         limit = int(os.environ.get("PIPA_CLAUDE_MAX_PER_DAY") or 5)
@@ -1650,7 +1657,9 @@ class ClaudeHelpTool(_HealthTool):
             return ("Not sent: run refeicao_foto on this photo first. Claude is only for a meal the local "
                     "analysis couldn't make out.")
         if not seen["struggled"] and not pessoa_disse_errado:
-            return ("Not sent: refeicao_foto identified this meal with confidence. Show the person its list; ask "
+            return ("Not sent: refeicao_foto identified this meal with confidence, and pessoa_disse_errado wasn't "
+                    "true. If the person said the list is wrong, call again with pessoa_disse_errado=true. "
+                    "Otherwise show the person its list; ask "
                     "Claude only if they say it is wrong.")
         if limit := self._limit_reached():
             return limit
