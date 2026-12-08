@@ -1540,7 +1540,9 @@ class DiaryTool(_HealthTool):
             food_again.append(again)
         if bad:
             return ("Nothing saved. Not an id from a search or from refeicao_foto, or no amount: "
-                    + "; ".join(bad) + ". Use the 8-character ids in brackets and send the whole list again.")
+                    + "; ".join(bad) + ". Use the 8-character ids in brackets and send the whole list again. "
+                    "An id from an earlier conversation may be forgotten (PiPA restarted): search it again "
+                    "with diario(acao='buscar') to get a valid one.")
         if prato and not foods:
             return "Nothing saved: prato needs the dish's foods in itens, with gramas."
         # 2026-12-08: the model passed prato='almoço' for 16 g of chocolate, which would have saved
