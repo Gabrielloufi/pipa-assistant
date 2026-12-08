@@ -616,7 +616,20 @@ def _food_line(f: dict) -> str:
     label = " [product label, Open Food Facts]" if f.get("source") == "off" else ""
     if f.get("id"):
         _FOODS[str(f["id"])] = f
-    return f"[{_short(f.get('id'))}] {name}{brand}{energy}{raw}{label}"
+    return f"[{_short(f.get('id'))}] {name}{brand}{energy}{_unit_kcal(f, kcal)}{raw}{label}"
+
+
+def _unit_kcal(f: dict, kcal: float | None) -> str:
+    """The catalogue's usual portion with its kcal, computed here: asked "how many calories in a
+    pão francês", the model multiplied the kcal per 100 g by a weight it guessed (2026-12-08)."""
+    # FNDDS portions come labelled with codes ("62014"): only a label in words says what the portion is
+    servings = [s for s in f.get("servings") or [] if isinstance(s, dict) and s.get("unit") == "g"
+                and _num(s.get("quantity")) > 0 and re.search(r"[a-zA-Z]", str(s.get("label") or ""))]
+    if kcal is None or (f.get("basisUnit") or "g") != "g" or not servings:
+        return ""
+    s = next((s for s in servings if s.get("id") == f.get("defaultServingId")), servings[0])
+    grams = _num(s["quantity"])
+    return f"; {s['label']} = {_fmt(round(grams))} g, {round(kcal * grams / 100)} kcal"
 
 
 def _recipe_weight(r: dict) -> float:
@@ -1326,6 +1339,10 @@ class DiaryTool(_HealthTool):
                          "fewer words. If you'd use something similar, tell the person which and wait for their yes."
                          + (" After two searches, ajuda_claude with produto can find the right terms."
                             if claude_ready() else ""))
+        if foods or labels or dishes:
+            # 2026-12-08: asked about one pão francês, the model multiplied 272 kcal/100 g by a weight
+            lines.append("These are per 100 g. For the kcal of an amount (one unit, a portion), call "
+                         "diario(acao='calcular') with the grams and repeat its numbers; never multiply yourself.")
         return "\n".join(lines)
 
     @staticmethod
