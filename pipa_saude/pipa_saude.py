@@ -1273,7 +1273,9 @@ class DiaryTool(_HealthTool):
                          "tarde, pré/pós-treino), bebidas (drinks). Not needed when only supplements are added"},
             "itens": {"type": "array", "description": "for 'calcular' and 'adicionar'", "items": {"type": "object", "properties": {
                 "alimento_id": {"type": "string"}, "gramas": {"type": "number"},
-                "porcoes": {"type": "number", "description": "for a supplement or a saved dish: servings, instead of gramas"}},
+                "porcoes": {"type": "number", "description": "for a supplement or a saved dish: servings, instead of gramas"},
+                "repetir": {"type": "boolean", "description": "for 'adicionar': true only when the preview said this "
+                            "item is already in the meal and the person said they really had another one"}},
                 "required": ["alimento_id"]}},
             "analise_id": {"type": "string", "description": "for 'adicionar', when the foods come from refeicao_foto"},
             "prato": {"type": "string", "description": "for 'adicionar': save the foods as one dish with this name "
@@ -1434,18 +1436,44 @@ class DiaryTool(_HealthTool):
         return "Removed from the diary:\n" + "\n".join(f"- {r}" for r in removed)
 
     @staticmethod
-    async def preview(day: date, slot: str | None, foods: list[dict], doses: list[dict], prato: str) -> str:
-        """What 'adicionar' would save, with the app's numbers, for the person to agree to."""
+    async def preview(day: date, slot: str | None, foods: list[dict], doses: list[dict], prato: str,
+                      skip: set[int] = frozenset(), again: set[int] = frozenset()) -> str:
+        """What 'adicionar' would save, with the app's numbers, for the person to agree to. skip and
+        again are the item numbers (from 0, foods then doses; with prato, 0 is the whole dish)
+        already in that meal from the last minutes: skipped, or saved once more because the
+        person said they had another."""
         where = f"{day.isoformat()}" + (f", {meal_label(slot)}" if slot else "")
         lines = [f"NOT SAVED YET. Show the person exactly this and ask if it is right ({where}"
                  + (f", as the dish '{prato}'" if prato else "") + "):"]
+
+        def mark(n: int) -> str:
+            if n in skip:
+                return " <- ALREADY IN THIS MEAL (saved in the last minutes): will NOT be saved again"
+            if n in again:
+                return " <- already in this meal: will be saved once more, as they said they had another"
+            return ""
+
         if foods:
             shown = await DiaryTool.estimate([{"alimento_id": f.get("foodId") or f.get("recipeId"),
                                                "gramas": f["amount"]} for f in foods])
-            lines += [l for l in shown.splitlines()[1:] if not l.startswith("The grams are the guess")]
-        for d in doses:
+            left = list(enumerate(foods))
+            for l in shown.splitlines()[1:]:
+                if l.startswith("The grams are the guess"):
+                    continue
+                hit = next((i for i in left if l.startswith(f"- [{_short(i[1].get('foodId') or i[1].get('recipeId'))}]")),
+                           None)
+                if hit and not prato:
+                    left.remove(hit)
+                    l += mark(hit[0])
+                lines.append(l)
+            if prato and mark(0):
+                lines.append(f"The dish '{prato}' with this weight{mark(0)}")
+        for n, d in enumerate(doses, len(foods)):
             s = _SUPP.get(d["supplementId"]) or {}
-            lines.append(f"- [{d['supplementId'][:8]}] {s.get('name')}: {_fmt(d['servings'])} serving(s)")
+            lines.append(f"- [{d['supplementId'][:8]}] {s.get('name')}: {_fmt(d['servings'])} serving(s)" + mark(n))
+        if skip:
+            lines.append("Tell them which items are already in this meal and won't be saved twice. If they really had "
+                         "another one, call adicionar with repetir=true on that item: that shows a new preview.")
         lines.append("Save only when they say yes in their next message: then call diario(acao='adicionar') again "
                      "with exactly the same data, refeicao, itens" + (" and prato" if prato else "") + ". If they "
                      "change anything, call it with the new list: that shows a new preview. Until the tool "
@@ -1477,8 +1505,10 @@ class DiaryTool(_HealthTool):
             return "Give itens: [{alimento_id, gramas}, ...]."
         # Check the whole list before saving any of it
         foods, doses, bad = [], [], []
+        food_again, dose_again = [], []      # repetir, per food and per dose
         for n, it in enumerate(itens, 1):
             it = it if isinstance(it, dict) else {"alimento_id": it}
+            again = it.get("repetir") is True or str(it.get("repetir")).lower() == "true"
             ref = _resolve(it.get("alimento_id"))
             if ref and _KIND.get(ref) == "supplement":
                 s = _SUPP[ref]
@@ -1490,6 +1520,7 @@ class DiaryTool(_HealthTool):
                                f"{_serving(s)})")
                     continue
                 doses.append({"supplementId": ref, "servings": round(servings, 3)})
+                dose_again.append(again)
                 continue
             if ref and _KIND.get(ref) == "recipe":
                 r = _RECIPES[ref]
@@ -1499,12 +1530,14 @@ class DiaryTool(_HealthTool):
                                if prato else "give gramas, or porcoes of the whole dish") + ")")
                     continue
                 foods.append({"recipeId": ref, "amount": round(grams, 1), "unit": "g"})
+                food_again.append(again)
                 continue
             grams = _num(it.get("gramas"))
             if not ref or grams <= 0:
                 bad.append(f"item {n} ({it.get('alimento_id')})")
                 continue
             foods.append({"foodId": ref, "amount": round(grams, 1), "unit": "g"})
+            food_again.append(again)
         if bad:
             return ("Nothing saved. Not an id from a search or from refeicao_foto, or no amount: "
                     + "; ".join(bad) + ". Use the 8-character ids in brackets and send the whole list again.")
@@ -1527,28 +1560,37 @@ class DiaryTool(_HealthTool):
             return f"Nothing saved: {analise_id} isn't an analysis id from refeicao_foto."
 
         key = json.dumps({"day": day.isoformat(), "slot": slot, "prato": _norm(prato), "analysis": analysis,
-                          "foods": sorted((f.get("foodId") or f.get("recipeId"), f["amount"]) for f in foods),
-                          "doses": sorted((d["supplementId"], d["servings"]) for d in doses)})
+                          "foods": sorted((f.get("foodId") or f.get("recipeId"), f["amount"], a)
+                                          for f, a in zip(foods, food_again)),
+                          "doses": sorted((d["supplementId"], d["servings"], a) for d, a in zip(doses, dose_again))})
         answer = _confirmed("adicionar", key)
         if answer == "again":
             return NOT_ANSWERED
-        if answer == "new":
-            return await DiaryTool.preview(day, slot, foods, doses, prato)
 
+        # Already in this meal from the last minutes: a retry after an error or a timeout must not
+        # save it twice, but a second burger the person really had must go in (2026-12-08, the
+        # rule dropped it silently). The preview says which, and repetir=true saves it once more.
         existing = await _on("GET", f"/api/v1/diary/{day.isoformat()}")
         rows = [e for m in existing.get("meals") or [] for e in m.get("entries") or []]
         rows += (existing.get("drinks") or {}).get("entries") or []
         twins = _recent_twins(rows, slot) if slot else set()
         taken = _recent_doses(existing.get("supplementIntakes") or [])
-        fresh_doses = [d for d in doses if (d["supplementId"], d["servings"]) not in taken]
         if prato:
             weight = round(sum(f["amount"] for f in foods), 1)
-            dup = (f"name:{_norm(prato)}", weight) in twins
-            fresh_foods = [] if dup else foods
+            dup = {0} if (f"name:{_norm(prato)}", weight) in twins else set()
+            wanted = {0} if any(food_again) else set()
         else:
-            fresh_foods = [it for it in foods if (it.get("foodId") or it.get("recipeId"), it["amount"]) not in twins]
-        skipped = (len(foods) - len(fresh_foods) if not prato else (1 if not fresh_foods else 0)) \
-            + len(doses) - len(fresh_doses)
+            dup = {n for n, f in enumerate(foods) if (f.get("foodId") or f.get("recipeId"), f["amount"]) in twins}
+            wanted = {n for n, a in enumerate(food_again) if a}
+        dup |= {n for n, d in enumerate(doses, len(foods)) if (d["supplementId"], d["servings"]) in taken}
+        wanted |= {n for n, a in enumerate(dose_again, len(foods)) if a}
+        if answer == "new":
+            return await DiaryTool.preview(day, slot, foods, doses, prato, skip=dup - wanted, again=dup & wanted)
+
+        drop = dup - wanted
+        fresh_doses = [d for n, d in enumerate(doses, len(foods)) if n not in drop]
+        fresh_foods = ([] if 0 in drop else foods) if prato else [f for n, f in enumerate(foods) if n not in drop]
+        skipped = len(drop)
 
         entries, logged, failed = [], [], None
         if fresh_foods and prato:
@@ -1594,7 +1636,8 @@ class DiaryTool(_HealthTool):
         if not lines:
             lines.append("Nothing new saved.")
         if skipped:
-            lines.append(f"{skipped} item(s) were already saved in the last minutes, so they were not saved again.")
+            lines.append(f"{skipped} item(s) were already saved in the last minutes, so they were not saved again. "
+                         "If the person really had another one, call adicionar with that item and repetir=true.")
         if failed:
             lines.append(f"Stopped at {failed}. The items above ARE saved: never send them again; fix only "
                          "the failed one and the ones after it.")
