@@ -244,6 +244,17 @@ The `pipa_saude` plugin gives PiPA three tools. Each part loads only when it is 
     in the catalogue has all the words, as with a brand, it asks Open Food Facts through
     openNutrition, which keeps those products in its catalogue with their label's values, and
     tries again when Open Food Facts is busy.
+  - A supplement that isn't in openNutrition is created from its label (`criar_suplemento`):
+    PiPA copies each row of the nutrition table, per serving, from the photo the person sent or
+    the numbers they typed. Energy, macros, sodium, vitamins and minerals count in the day's
+    totals; other rows (amino acids, extracts) are kept on the supplement without counting.
+    `buscar` also tries each word of the name, puts the person's own supplements first, and
+    says to create the missing one from its label rather than log another in its place.
+  - Saves, removals and new supplements are shown first and done only in a later message,
+    after the person's yes. The preview also lists what is already in that meal and that day,
+    and marks the same food or supplement logged earlier that day. After saving or removing,
+    the tool reads the day again and says whether each item is there (or gone) as asked, or
+    "CHECK FAILED" with what is wrong.
   - `PIPA_OPENNUTRITION_URL` (e.g. `http://127.0.0.1:8320`) and a session made with
     `pipa-opennutrition-login CODE`, the code from openNutrition's "sign in on another device".
     openNutrition's API tokens only read, so this is a full session of your account.
@@ -378,6 +389,15 @@ While the file `~/.local/state/pipa/gpu-liberada` exists (`PIPA_GPU_HOLD` moves 
 Gabe Link Hub creates the file on "Limpar PiPA" and removes it on "Carregar PiPA" (the stack's
 `"hold"`). **despausar** removes it too. Every person's PiPA reads the same file, since they
 share the GPU, and the model-call page shows it.
+
+## A yes to a preview
+
+`diario` keeps the preview it is waiting on in `~/.local/state/pipa/pendente/` (one file per
+conversation, with the exact arguments that carry it out). When the person's next message is a
+plain yes ("sim", "pode", "isso"; not "sim, mas troca..."), `pipa-llm-log` appends that preview
+and its arguments to the message and asks the model for a tool call (`tool_choice: required`),
+so it can't answer "salvei" without saving, even when nanobot compacted the conversation and the
+model no longer sees the preview. Any other answer drops the file; it expires after 30 minutes.
 
 ## Tool schemas from Home Assistant
 
