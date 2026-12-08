@@ -2082,7 +2082,7 @@ class ClaudeHelpTool(_HealthTool):
             return await self.product(produto.strip(), motivo, contexto)
         return ("Not sent: ajuda_claude only identifies food: give caminho (a photo refeicao_foto analysed) or "
                 "produto (a food told in words that diario searches didn't find). For anything else, even when the "
-                "person says 'pergunta pro Claude', answer it yourself.")
+                "person says 'pergunta pro Claude', answer it yourself, and tell them you didn't ask Claude and why.")
 
     def _limit_reached(self) -> str:
         limit = int(os.environ.get("PIPA_CLAUDE_MAX_PER_DAY") or 5)
@@ -2136,7 +2136,9 @@ class ClaudeHelpTool(_HealthTool):
                  if chat == session and time.time() - at <= CLAUDE_WINDOW_S]
         if len(tried) < 2:
             return ("Not sent: search with diario(acao='buscar') first, twice with different words (the catalogue's "
-                    "English name, the brand and the product). Claude is only for a food those searches can't find.")
+                    "English name, the brand and the product). Claude is only for a food those searches can't find. "
+                    "If the person asked for Claude and the searches answer it, tell them you didn't need to ask "
+                    "Claude and why.")
         if limit := self._limit_reached():
             return limit
         searches = "\n".join(f"- '{term}': " + ("; ".join(names) or "nothing") for term, names in tried[-6:])
