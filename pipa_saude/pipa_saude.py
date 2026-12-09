@@ -4,11 +4,13 @@
                   openGym, see the last days, or remove a day (both, or one of them)
   refeicao_foto   what openNutrition's own photo analysis sees on a plate the person sent,
                   with catalogue matches; saves nothing
-  diario          openNutrition's food diary: search the catalogue, add foods (also the result
-                  of refeicao_foto), see a day, remove entries
+  diario          openNutrition's food diary: search the catalogue (and Open Food Facts' labels
+                  when nothing in it has all the words), add foods (also the result of
+                  refeicao_foto), see a day, remove entries
   ajuda_claude    only when refeicao_foto couldn't tell what a meal is (or the person said it
-                  got it wrong): asks Claude, through Anthropic's API, for the parts, grams and
-                  catalogue search terms; never calories, which the diary calculates
+                  got it wrong), or two searches didn't find a food told in words: asks Claude,
+                  through Anthropic's API, for the parts and grams of a photo or the name of a food,
+                  with catalogue search terms; never calories, which the diary calculates
 
 Each part loads only when it is configured, through the environment (secrets.env):
 
@@ -25,7 +27,8 @@ Each part loads only when it is configured, through the environment (secrets.env
               full session: PiPA can add and remove diary entries. The photo analysis needs an AI
               provider set in openNutrition.
   Claude      ANTHROPIC_API_KEY. The photo leaves the house for Anthropic, so only for a photo
-              refeicao_foto analysed in the last 30 minutes and couldn't make out, at most
+              refeicao_foto analysed in the last 30 minutes and couldn't make out; a food in words
+              only after two diario searches in the last 30 minutes (they go along). At most
               PIPA_CLAUDE_MAX_PER_DAY calls a day (default 5); model PIPA_CLAUDE_MODEL (default
               claude-opus-5-5). Every call is logged, without the image, to claude-calls.jsonl in
               PIPA_STATE_DIR (default ~/.local/state/pipa).
@@ -61,6 +64,9 @@ GOOGLE_ENV = ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REFRESH_TOKEN"
 SHEET_EPOCH = date(1899, 12, 30)
 MAX_PHOTO_BYTES = 20 * 1024 * 1024
 ANALYSIS_WAIT_S = 150
+# nanobot names a file it saves from a chat by its type
+IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".heic", ".heif"}
+AUDIO_SUFFIXES = {".ogg", ".oga", ".opus", ".mp3", ".m4a", ".wav", ".aac", ".flac", ".weba"}
 
 # Claude, only as the fallback for a meal the local model can't make out (Gabriel, 2026-12-07)
 CLAUDE_MODEL = "claude-opus-5-5"
@@ -92,6 +98,32 @@ CLAUDE_SCHEMA = {
                 "nome": {"type": "string"}, "termo_busca": {"type": "string"}, "gramas": {"type": "number"},
                 "preparo": {"type": "string"}, "confianca": {"type": "string", "enum": ["alta", "media", "baixa"]},
             }}},
+        "incertezas": {"type": "array", "items": {"type": "string"}},
+        "perguntas": {"type": "array", "items": {"type": "string"}},
+    },
+}
+# A food told in words that the diary's searches didn't find (2026-12-07: "chocolate ao leite Milka"
+# became "chocolate milk", the drink). Claude names the food and the terms; the tool searches them
+CLAUDE_SYSTEM_TEXT = (
+    "You help a home assistant in Brazil log what a person ate in a nutrition diary. Its catalogue holds USDA "
+    "foods under English names ('Candies, milk chocolate'; 'Chocolate milk, whole' is the drink; 'Rice, white, "
+    "long-grain, cooked') and packaged products from Open Food Facts under their brand and product name. Its "
+    "small local model couldn't find the food the person described; the searches it tried and the first names "
+    "they found are below. Say what the food is, and give termos_catalogo: one to three short English search "
+    "terms for the generic food in the catalogue's style, the closest first ('candies milk chocolate'); and "
+    "termo_rotulo: the brand and product as sold, to find its label in Open Food Facts ('Milka Alpine Milk'), or "
+    "an empty string for a food without a brand. Never give calories, macros or weights: the diary takes them "
+    "from the catalogue or the label, and the person says how much they ate. Write what you are unsure of in "
+    "incertezas and the questions that would settle it in perguntas; set identificado to false only if you "
+    "can't tell what the food is. Write in Brazilian Portuguese, except the search terms.")
+CLAUDE_TEXT_SCHEMA = {
+    "type": "object", "additionalProperties": False,
+    "required": ["identificado", "alimento", "termos_catalogo", "termo_rotulo", "incertezas", "perguntas"],
+    "properties": {
+        "identificado": {"type": "boolean"},
+        "alimento": {"type": "string"},
+        "termos_catalogo": {"type": "array", "items": {"type": "string"}},
+        "termo_rotulo": {"type": "string"},
         "incertezas": {"type": "array", "items": {"type": "string"}},
         "perguntas": {"type": "array", "items": {"type": "string"}},
     },
@@ -581,9 +613,10 @@ def _food_line(f: dict) -> str:
     energy = f", {round(kcal)} kcal/{per}" if kcal is not None else ""
     name = str(f.get("name") or "")
     raw = " [RAW/DRY]" if RAW.search(name) and GRAIN.search(name) else ""
+    label = " [product label, Open Food Facts]" if f.get("source") == "off" else ""
     if f.get("id"):
         _FOODS[str(f["id"])] = f
-    return f"[{_short(f.get('id'))}] {name}{brand}{energy}{raw}"
+    return f"[{_short(f.get('id'))}] {name}{brand}{energy}{raw}{label}"
 
 
 def _recipe_weight(r: dict) -> float:
@@ -621,6 +654,78 @@ def _per_grams(f: dict, grams: float) -> dict[str, float] | None:
 
 def _macros(n: dict[str, float]) -> str:
     return ", ".join(f"{_fmt(round(n[code]))} {label}" for code, label in MACROS if code in n)
+
+
+# ---------------------------------------------------------------- finding a food
+
+# openNutrition lists first the names that start with the first word searched and what the person
+# already ate: for "milk chocolate" the chocolate milks came first and "Candies, milk chocolate" was
+# 34th (2026-12-07). 'buscar' takes this many and puts the names that fit the words first
+SEARCH_PAGE = 50
+STOPWORDS = {"a", "ao", "as", "com", "da", "das", "de", "do", "dos", "e", "em", "na", "no", "o", "os",
+             "and", "in", "of", "the", "with"}
+# Records that openNutrition marks as wrong (an Open Food Facts label with 5600 kcal/100 g)
+OFF_BAD_FLAGS = {"implausible", "energy_inconsistent"}
+OFF_TRIES = 3
+# What 'buscar' was asked lately, with the first names it found: ajuda_claude's text mode needs two
+_SEARCHES: list[tuple[float, str, list[str]]] = []
+
+
+def _words(text: Any) -> list[str]:
+    return re.findall(r"[a-z0-9%]+", _norm(str(text or "")).lower())
+
+
+def _has(word: str, words: list[str]) -> bool:
+    return any(w in (word, word + "s", word + "es") or word == w + "s" for w in words)
+
+
+def _match(term: str, f: dict) -> tuple[int, int, int, int]:
+    """How well a name fits the words searched, higher first: it has all of them; one part of the name
+    (between commas) is exactly them, the fewer other words the better ("Candies, milk chocolate");
+    they come in that order inside one part ("SYMPHONY Milk Chocolate Bar", not "Chocolate milk")."""
+    want = [w for w in _words(term) if w not in STOPWORDS] or _words(term)
+    name = str(f.get("name") or "")
+    words = _words(name) + _words(f.get("brand"))
+    if not want or not all(_has(w, words) for w in want):
+        return (0, 0, 0, 0)
+    if len(want) == 1:
+        return (1, 0, 0, 0)
+    parts = [[w for w in _words(p) if w not in STOPWORDS] for p in name.split(",")]
+    exact = any(p == want for p in parts)
+    in_order = any(p[i:i + len(want)] == want for p in parts for i in range(len(p)))
+    return (1, int(exact), -len(_words(name)) if exact else 0, int(in_order))
+
+
+async def catalogue(term: str) -> tuple[list[dict], bool]:
+    """The catalogue's foods for a term, the best fits first, and whether one has all the words."""
+    found = await _on("GET", "/api/v1/foods", params={"q": term, "pageSize": SEARCH_PAGE})
+    foods = found.get("items") or found.get("foods") or (found if isinstance(found, list) else [])
+    foods = [f for f in foods if not OFF_BAD_FLAGS & set(f.get("qualityFlags") or [])]
+    ranked = sorted(enumerate(foods), key=lambda t: (_match(term, t[1]), -t[0]), reverse=True)
+    foods = [f for _, f in ranked]
+    return foods, bool(foods) and _match(term, foods[0])[0] == 1
+
+
+async def search_off(term: str) -> tuple[list[dict], str]:
+    """Open Food Facts' packaged products for a term, through openNutrition, which keeps them in its
+    catalogue: they get ids, and the app calculates from their label. Or what went wrong."""
+    problem = ""
+    for attempt in range(OFF_TRIES):
+        try:
+            data = await _on("POST", "/api/v1/foods/external-search", body={"provider": "off", "q": term[:120]},
+                             timeout=45)
+        except HealthError as e:
+            problem = str(e)
+            # Open Food Facts' search is often busy (503) for a moment; anything else won't pass by retrying
+            if not re.search(r"answered 5\d\d", problem):
+                break
+            await asyncio.sleep(2 * (attempt + 1))
+            continue
+        except httpx.HTTPError as e:
+            problem = f"couldn't reach openNutrition ({e.__class__.__name__})"
+            break
+        return [f for f in data.get("items") or [] if not OFF_BAD_FLAGS & set(f.get("qualityFlags") or [])], ""
+    return [], problem
 
 
 def _entry_line(e: dict) -> str:
@@ -721,6 +826,12 @@ def _photo(raw: str) -> Path | str:
         return f"There's no file at {raw}. Use the path from the message's [image: ...] exactly."
     if not path.is_relative_to(_media_dir()):
         return "Only images the person sent in this chat can be used (nanobot's media folder)."
+    # 2026-12-07: PiPA sent a voice message's .ogg here, and openNutrition answered 415
+    if path.suffix.lower() in AUDIO_SUFFIXES:
+        return ("That is a voice message, not a photo: what it says is already in the message as "
+                "[transcription: ...]. Work from that text; there is no photo to analyse.")
+    if path.suffix.lower() not in IMAGE_SUFFIXES:
+        return "That isn't a photo (jpg, png, webp, heic): only photos can be analysed."
     if not path.is_file() or path.stat().st_size > MAX_PHOTO_BYTES:
         return "That isn't an image file of up to 20 MB."
     return path
@@ -813,20 +924,19 @@ def _image_block(path: Path) -> dict:
                                         "data": base64.standard_b64encode(buf.getvalue()).decode()}}
 
 
-async def ask_claude(images: list[Path], said: str, why: str, local: str) -> tuple[dict | None, str, dict]:
-    """Claude's reading of the meal: (the answer, or None with the reason in the text; a log row)."""
+async def ask_claude(images: list[Path], text: str, why: str, *, system: str = CLAUDE_SYSTEM,
+                     schema: dict = CLAUDE_SCHEMA, effort: str = "medium") -> tuple[dict | None, str, dict]:
+    """Claude's answer as the schema asks: (the answer, or None with the reason in the text; a log row)."""
     import anthropic  # nanobot depends on it
 
     model = os.environ.get("PIPA_CLAUDE_MODEL") or CLAUDE_MODEL
-    text = (f"What the person said: {said or '(nothing)'}\nWhy the local model needs help: {why}\n"
-            f"The local model's analysis:\n{local[:3000]}")
     row: dict[str, Any] = {"model": model, "why": why[:300], "images": len(images)}
     client = anthropic.AsyncAnthropic(timeout=120.0, max_retries=1)
     try:
         response = await client.beta.messages.create(
-            model=model, max_tokens=16000, system=CLAUDE_SYSTEM,
+            model=model, max_tokens=16000, system=system,
             betas=["server-side-fallback-2026-07-01"], fallbacks="default",
-            output_config={"effort": "medium", "format": {"type": "json_schema", "schema": CLAUDE_SCHEMA}},
+            output_config={"effort": effort, "format": {"type": "json_schema", "schema": schema}},
             messages=[{"role": "user", "content": [_image_block(p) for p in images] + [{"type": "text", "text": text}]}])
     except anthropic.AuthenticationError:
         return None, "Anthropic refused the API key (ANTHROPIC_API_KEY).", {**row, "error": "auth"}
@@ -845,7 +955,7 @@ async def ask_claude(images: list[Path], said: str, why: str, local: str) -> tup
     if price:
         row["usd"] = round((usage.input_tokens * price[0] + usage.output_tokens * price[1]) / 1e6, 4)
     if response.stop_reason == "refusal":
-        return None, "Claude declined to answer about this photo.", row
+        return None, "Claude declined to answer.", row
     if response.stop_reason == "max_tokens":
         return None, "Claude's answer was cut off.", row
     try:
@@ -870,6 +980,41 @@ def describe_claude(answer: dict, model: str) -> str:
         lines.append("Ask the person: " + " / ".join(answer["perguntas"]))
     lines.append("Tell the person you asked Claude. Next: diario(acao='buscar') with each term, "
                  "diario(acao='calcular') with the ids and grams, show the total, and save only after their yes.")
+    return "\n".join(lines)
+
+
+async def find_with_claude(answer: dict) -> list[str]:
+    """The diary's search for the terms Claude gave: the catalogue for each generic term, and the
+    product's label (the catalogue first, then Open Food Facts)."""
+    lines = []
+    for term in [t for t in answer.get("termos_catalogo") or [] if str(t).strip()][:3]:
+        foods, _ = await catalogue(term)
+        lines += [f"Catalogue, '{term}':"] + ([f"- {_food_line(f)}" for f in foods[:3]] or ["- nothing"])
+    label = str(answer.get("termo_rotulo") or "").strip()
+    if label:
+        foods, every = await catalogue(label)
+        problem = ""
+        if not every:
+            foods, problem = await search_off(label)
+        lines.append(f"Product label, '{label}':")
+        lines += [f"- {_food_line(f)}" for f in foods[:4]] or [
+            f"- Open Food Facts didn't answer ({problem})" if problem else "- not in Open Food Facts"]
+    return lines
+
+
+def describe_claude_text(answer: dict, model: str, found: list[str]) -> str:
+    if not answer.get("identificado"):
+        lines = [f"Claude ({model}) couldn't tell what this food is either."]
+    else:
+        lines = [f"Claude ({model}) says it is: {answer.get('alimento')} (Claude gives no calories). The diary "
+                 "found, for the terms it gave:"] + found
+    if answer.get("incertezas"):
+        lines.append("Uncertain: " + "; ".join(answer["incertezas"]))
+    if answer.get("perguntas"):
+        lines.append("Ask the person: " + " / ".join(answer["perguntas"]))
+    lines.append("Tell the person you asked Claude. Propose the item that is what they ate (the label of the brand "
+                 "they named before a generic food), with its kcal for their grams (diario(acao='calcular')), and "
+                 "save only after their yes. If none fits, say so: they can scan the barcode in openNutrition's app.")
     return "\n".join(lines)
 
 
@@ -1047,7 +1192,10 @@ class DiaryTool(_HealthTool):
     def description(self) -> str:
         return ("The person's food diary in openNutrition: foods, saved dishes and supplements. acao='buscar' searches "
                 "the catalogue (English names work best for foods: 'rice white cooked', 'chicken breast breaded "
-                "fried'), the dishes saved before and the supplements (also by Portuguese name: 'creatina', 'whey'). "
+                "fried', 'candies milk chocolate' for a chocolate bar), the dishes saved before and the supplements "
+                "(also by Portuguese name: 'creatina', 'whey'); for a packaged product put the brand in termo "
+                "('Milka ao leite'): when nothing in the catalogue has all the words it searches Open Food Facts, "
+                "whose products come with their label's values. "
                 "acao='calcular' adds up itens (alimento_id + gramas) per item and in total, saving nothing: use it "
                 "for a dish that isn't in the catalogue (a restaurant or delivery meal), built from its parts. "
                 "acao='adicionar' saves, all in one call: itens with alimento_id (the 8-character id in brackets, from "
@@ -1103,21 +1251,38 @@ class DiaryTool(_HealthTool):
     async def search(self, termo: str | None) -> str:
         if not termo:
             return "Give termo to search for."
-        found = await _on("GET", "/api/v1/foods", params={"q": termo, "pageSize": 8})
-        foods = found.get("items") or found.get("foods") or (found if isinstance(found, list) else [])
+        foods, every = await catalogue(termo)
         supps = (await _on("GET", "/api/v1/supplements", params={"q": termo, "pageSize": 5})).get("items") or []
         words = [w for w in _norm(termo).split() if len(w) > 2]
         dishes = [r for r in (await _on("GET", "/api/v1/recipes")).get("items") or []
                   if words and all(w in _norm(r.get("name") or "") for w in words)]
-        if not foods and not supps and not dishes:
-            return (f"Nothing in the food catalogue, the saved dishes or the supplements for '{termo}'. Try other "
-                    "words (foods in English) or a simpler name.")
+        # Nothing has all the words (a brand, a packaged product): its label may be in Open Food Facts
+        labels, problem = [], ""
+        if not every and not dishes and not any(_match(termo, s)[0] for s in supps):
+            labels, problem = await search_off(termo)
+        _SEARCHES.append((time.time(), termo, [str(f.get("name")) for f in (labels or foods)[:3]]))
+        del _SEARCHES[:-20]
         lines = []
         if dishes:
             lines += ["Saved dishes:"] + [f"- {_recipe_line(r)}" for r in dishes[:5]]
-        lines += [f"Catalogue, '{termo}':"] + [f"- {_food_line(f)}" for f in foods[:8]]
+        if foods:
+            lines += [f"Catalogue, '{termo}':"] + [f"- {_food_line(f)}" for f in foods[:8]]
+        if labels:
+            lines += [f"Packaged products in Open Food Facts, '{termo}' (their label's values):"]
+            lines += [f"- {_food_line(f)}" for f in labels[:8]]
         if supps:
             lines += ["Supplements:"] + [f"- {_supp_line(s)}" for s in supps[:5]]
+        if problem:
+            lines.append(f"Open Food Facts didn't answer ({problem}); it is often busy for a minute: search again.")
+        if not lines:
+            lines.append(f"Nothing in the food catalogue, Open Food Facts, the saved dishes or the supplements for "
+                         f"'{termo}'.")
+        if not every and not dishes and not labels:
+            lines.append("None of these has all the words searched. Try the catalogue's English name (a chocolate bar "
+                         "is 'candies milk chocolate'; 'chocolate milk' is the drink), the brand and the product, or "
+                         "fewer words. If you'd use something similar, tell the person which and wait for their yes."
+                         + (" After two searches, ajuda_claude with produto can find the right terms."
+                            if claude_ready() else ""))
         return "\n".join(lines)
 
     @staticmethod
@@ -1348,28 +1513,56 @@ class ClaudeHelpTool(_HealthTool):
 
     @property
     def description(self) -> str:
-        return ("Asks Claude (Anthropic's model, outside the house) what is in a meal photo. Only after "
-                "refeicao_foto on that photo, and only when it failed, wasn't sure, or the person said it got the "
-                "meal wrong: never for a meal refeicao_foto identified. It answers with the parts, grams and "
-                "catalogue search terms, never calories; then search, calculate and confirm with the person as "
-                "usual. Limited to a few calls a day.")
+        return ("Asks Claude (Anthropic's model, outside the house) for help identifying food, a few times a day. "
+                "A photo (caminho): only after refeicao_foto on it failed, wasn't sure, or the person said it got the "
+                "meal wrong; it answers with the parts, grams and catalogue search terms. A food told in words "
+                "(produto, e.g. 'chocolate ao leite Milka'): only after two diario searches didn't find it; it "
+                "answers with what the food is and searches the catalogue and the product's label itself. Never for "
+                "a food already found, and never calories: search, calculate and confirm with the person as usual.")
 
     @property
     def parameters(self) -> dict[str, Any]:
         return {"type": "object", "properties": {
-            "caminho": {"type": "string", "description": "the meal photo's path from [image: <path>], the one "
+            "caminho": {"type": "string", "description": "for a photo: its path from [image: <path>], the one "
                         "refeicao_foto analysed"},
-            "motivo": {"type": "string", "description": "why the local analysis isn't enough"},
-            "contexto": {"type": "string", "description": "what the person said about the meal (place, size, "
+            "produto": {"type": "string", "description": "for a food told in words: what the person said they ate, "
+                        "brand included, in their words"},
+            "motivo": {"type": "string", "description": "why the local analysis or the searches aren't enough"},
+            "contexto": {"type": "string", "description": "what else the person said about it (place, size, "
                          "parts), in their words"},
-            "outras_fotos": {"type": "array", "items": {"type": "string"}, "description": "up to 2 more images "
-                             "from the message, e.g. the order or the menu"},
+            "outras_fotos": {"type": "array", "items": {"type": "string"}, "description": "with caminho: up to 2 "
+                             "more images from the message, e.g. the order or the menu"},
             "pessoa_disse_errado": {"type": "boolean", "description": "true when the person said refeicao_foto "
                                     "got the meal wrong"},
-        }, "required": ["caminho", "motivo"]}
+        }, "required": ["motivo"]}
 
-    async def execute(self, caminho: str, motivo: str, contexto: str | None = None,
-                      outras_fotos: list | None = None, pessoa_disse_errado: bool = False, **kwargs: Any) -> str:
+    async def execute(self, motivo: str, caminho: str | None = None, produto: str | None = None,
+                      contexto: str | None = None, outras_fotos: list | None = None,
+                      pessoa_disse_errado: bool = False, **kwargs: Any) -> str:
+        if caminho:
+            return await self.photo(caminho, motivo, contexto, outras_fotos, pessoa_disse_errado)
+        if produto and produto.strip():
+            return await self.product(produto.strip(), motivo, contexto)
+        return ("Give caminho (a photo refeicao_foto analysed) or produto (a food told in words that diario "
+                "searches didn't find).")
+
+    def _limit_reached(self) -> str:
+        limit = int(os.environ.get("PIPA_CLAUDE_MAX_PER_DAY") or 5)
+        if claude_calls_on(self.now().date()) >= limit:
+            return (f"Not sent: the {limit} Claude calls of today are used. Ask the person what it is, or go on "
+                    "with what the local tools found.")
+        return ""
+
+    def _log(self, row: dict, answer: dict | None) -> dict:
+        row = {"day": self.now().date().isoformat(), "time": self.now().isoformat(timespec="seconds"), **row}
+        log = _claude_log()
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("a") as f:
+            f.write(json.dumps({**row, "answer": answer}, ensure_ascii=False) + "\n")
+        return row
+
+    async def photo(self, caminho: str, motivo: str, contexto: str | None, outras_fotos: list | None,
+                    pessoa_disse_errado: bool) -> str:
         path = _photo(caminho)
         if isinstance(path, str):
             return path
@@ -1380,11 +1573,8 @@ class ClaudeHelpTool(_HealthTool):
         if not seen["struggled"] and not pessoa_disse_errado:
             return ("Not sent: refeicao_foto identified this meal with confidence. Show the person its list; ask "
                     "Claude only if they say it is wrong.")
-        today = self.now().date()
-        limit = int(os.environ.get("PIPA_CLAUDE_MAX_PER_DAY") or 5)
-        if claude_calls_on(today) >= limit:
-            return (f"Not sent: the {limit} Claude calls of today are used. Ask the person what the meal is, or "
-                    "use the local analysis.")
+        if limit := self._limit_reached():
+            return limit
         images = [path]
         for raw in (outras_fotos or [])[:2]:
             extra = _photo(str(raw))
@@ -1392,12 +1582,34 @@ class ClaudeHelpTool(_HealthTool):
                 return f"Not sent: {extra}"
             if extra not in images:
                 images.append(extra)
-        answer, problem, row = await ask_claude(images, (contexto or "").strip(), motivo.strip(), seen["text"])
-        row = {"day": today.isoformat(), "time": self.now().isoformat(timespec="seconds"), **row}
-        log = _claude_log()
-        log.parent.mkdir(parents=True, exist_ok=True)
-        with log.open("a") as f:
-            f.write(json.dumps({**row, "answer": answer}, ensure_ascii=False) + "\n")
+        text = (f"What the person said: {(contexto or '').strip() or '(nothing)'}\nWhy the local model needs help: "
+                f"{motivo.strip()}\nThe local model's analysis:\n{seen['text'][:3000]}")
+        answer, problem, row = await ask_claude(images, text, motivo.strip())
+        row = self._log({"mode": "foto", **row}, answer)
         if answer is None:
             return f"Claude couldn't help: {problem} Ask the person what the meal is."
         return describe_claude(answer, row.get("served_by") or row["model"])
+
+    async def product(self, produto: str, motivo: str, contexto: str | None) -> str:
+        tried = [(term, names) for at, term, names in _SEARCHES if time.time() - at <= CLAUDE_WINDOW_S]
+        if len(tried) < 2:
+            return ("Not sent: search with diario(acao='buscar') first, twice with different words (the catalogue's "
+                    "English name, the brand and the product). Claude is only for a food those searches can't find.")
+        if limit := self._limit_reached():
+            return limit
+        searches = "\n".join(f"- '{term}': " + ("; ".join(names) or "nothing") for term, names in tried[-6:])
+        text = (f"What the person ate, in their words: {produto}\nMore of what they said: "
+                f"{(contexto or '').strip() or '(nothing)'}\nWhy the local model needs help: {motivo.strip()}\n"
+                f"Searches it tried, with the first names each found:\n{searches}")
+        answer, problem, row = await ask_claude([], text, motivo.strip(), system=CLAUDE_SYSTEM_TEXT,
+                                                schema=CLAUDE_TEXT_SCHEMA, effort="low")
+        row = self._log({"mode": "produto", **row}, answer)
+        if answer is None:
+            return f"Claude couldn't help: {problem} Ask the person what exactly it is (brand, product)."
+        try:
+            found = await find_with_claude(answer) if answer.get("identificado") else []
+        except (HealthError, httpx.HTTPError) as e:
+            terms = [*(answer.get("termos_catalogo") or []), answer.get("termo_rotulo") or ""]
+            found = [f"(The diary's search failed: {e}. Search these with diario(acao='buscar'): "
+                     + ", ".join(f"'{t}'" for t in terms if t) + ")"]
+        return describe_claude_text(answer, row.get("served_by") or row["model"], found)

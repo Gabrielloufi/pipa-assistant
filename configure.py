@@ -57,6 +57,9 @@ SETTINGS = {
         # Reachable from Telegram: no shell, and files only inside its workspace
         "exec": {"enable": False},
         "restrictToWorkspace": True,
+        # nanobot's own web tools off: the pipa_web plugin registers them again, with a search that
+        # tries other engines before giving up (nanobot skips a plugin named like a built-in tool)
+        "web": {"enable": False},
         # nanobot blocks private addresses for MCP; Home Assistant's is allowed
         "ssrfWhitelist": [f"{ha_ip}/32"],
     },

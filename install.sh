@@ -102,8 +102,9 @@ fi
 # catalog, the TV remote (its tools load only where couchPie's kiosk is installed),
 # OCR for images people send (loads only where tesseract is installed), and the health
 # log: weigh-ins to a spreadsheet and openGym, meals to openNutrition (each part loads only
-# once configured, see README.md)
-for plugin in pipa_clock pipa_calendar pipa_links pipa_tv pipa_ocr pipa_saude; do
+# once configured, see README.md), and the web search and fetch, with a search that tries other
+# engines before giving up (configure.py turns nanobot's own off)
+for plugin in pipa_clock pipa_calendar pipa_links pipa_tv pipa_ocr pipa_saude pipa_web; do
     "$VENV/bin/pip" install -q --no-deps --force-reinstall "$HERE/$plugin"
 done
 # pipa-stt talks Wyoming to the speech-to-text server

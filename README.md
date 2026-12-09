@@ -38,6 +38,7 @@ Telegram ─> nanobot gateway ─┘
 | `pipa_tv/` | nanobot's environment | A nanobot plugin: works a [couchPie](https://github.com/Gabrielloufi/couchpie) TV box on the same machine (puts a Netflix title on, opens an app, turns the TV on or off). Loads only where couchPie's `kiosk` is installed. |
 | `pipa-stt` | `~/.local/bin/pipa-stt` | PiPA's speech: OpenAI-style speech-to-text (voice notes) and text-to-speech endpoints in front of your own Wyoming servers (Whisper, a voice). |
 | `pipa_ocr/` | nanobot's environment | A nanobot plugin: reads the printed text in images people send (Tesseract). Loads only where `tesseract` is installed. |
+| `pipa_web/` | nanobot's environment | A nanobot plugin: nanobot's web search and page reader, with a search that tries other engines before giving up (`configure.py` turns nanobot's own off). |
 | `pipa_saude/` | nanobot's environment | A nanobot plugin: weigh-ins and body composition to a Google Sheet and [openGym](https://opengym.ch), meals to [openNutrition](https://opennutrition.ch)'s diary. Each part loads once configured. |
 | `pipa-google-auth` | `~/.local/bin/pipa-google-auth` | Authorizes PiPA to use your Google Calendar (and, with `--sheets`, Google Sheets), once, from a computer with a browser. |
 | `pipa-opennutrition-login` | `~/.local/bin/pipa-opennutrition-login` | Signs PiPA in to openNutrition with a "sign in on another device" code, once. |
@@ -237,7 +238,12 @@ The `pipa_saude` plugin gives PiPA three tools. Each part loads only when it is 
     `calcular` adds them up without saving, and `adicionar` with `prato` saves them as one
     openNutrition recipe (it calculates the nutrients) and logs it marked as an estimate.
     `buscar` finds the saved dishes, so the same order next time is one step. PiPA's own web
-    search (nanobot's DuckDuckGo) helps when a chain publishes its nutrition or portion sizes.
+    search (`pipa_web`) helps when a chain publishes its nutrition or portion sizes.
+  - `buscar` takes openNutrition's first 50 results and puts first the names that fit the words
+    (`milk chocolate` lists "Candies, milk chocolate" before the chocolate milks). When nothing
+    in the catalogue has all the words, as with a brand, it asks Open Food Facts through
+    openNutrition, which keeps those products in its catalogue with their label's values, and
+    tries again when Open Food Facts is busy.
   - `PIPA_OPENNUTRITION_URL` (e.g. `http://127.0.0.1:8320`) and a session made with
     `pipa-opennutrition-login CODE`, the code from openNutrition's "sign in on another device".
     openNutrition's API tokens only read, so this is a full session of your account.
@@ -250,8 +256,12 @@ The `pipa_saude` plugin gives PiPA three tools. Each part loads only when it is 
   the person says it got the meal wrong, PiPA can send that photo, and up to two more such as
   the order, to Claude through Anthropic's API. Claude answers with the parts, grams and
   catalogue search terms, never calories; PiPA then searches, calculates and asks as usual.
+  For a food told in words that two `diario` searches didn't find (`produto`), only the text
+  goes: what the person said and the searches tried. Claude names the food, a catalogue term
+  and the product's brand and name, and the tool runs those searches itself.
   - `ANTHROPIC_API_KEY` in `secrets.env` turns it on; without it the tool doesn't exist.
-  - Only for a photo `refeicao_foto` analysed in the last 30 minutes, at most
+  - Only for a photo `refeicao_foto` analysed in the last 30 minutes, or after two searches in
+    the last 30 minutes, at most
     `PIPA_CLAUDE_MAX_PER_DAY` calls a day (default 5), with `PIPA_CLAUDE_MODEL` (default
     `claude-opus-5-5`, with Anthropic's server-side fallback on a refusal).
   - Every call is logged, without the image, to `~/.local/state/pipa/claude-calls.jsonl`:

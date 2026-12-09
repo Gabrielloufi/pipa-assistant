@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pipa-web"
+version = "0.1.0"
+description = "nanobot plugin: nanobot's web_search and web_fetch, with a search that tries other engines before giving up"
+requires-python = ">=3.11"
+
+[project.entry-points."nanobot.tools"]
+web_search = "pipa_web:PipaWebSearch"
+web_fetch = "pipa_web:PipaWebFetch"
+
+[tool.setuptools]
+py-modules = ["pipa_web"]
