@@ -43,6 +43,13 @@ Four things it changes, because every call passes through here:
   (session compaction, Dream) gets a 503 at once, so it gives up in seconds instead of loading
   the model on each retry. "despausar" removes the file too. The path is the same for every
   person's PiPA, since they share the GPU.
+- A yes to a preview: pipa_saude keeps the preview it showed (diary saves, removals, new
+  supplements wait for the person's yes) in STATE/pendente/<session>.json, with the exact
+  arguments that carry it out. When the person's next message is a yes ("sim", "pode", "isso"),
+  that message gets the preview and the arguments appended, and the call asks for a tool call
+  (tool_choice "required"), so the model can't answer "salvei" without saving. 2026-12-08: it did,
+  after its history had been compacted away and the request held only the system prompt and the
+  "sim". Any other answer drops the file: the model shows a new preview if something changed.
 """
 
 import fnmatch
@@ -86,6 +93,13 @@ GPU_HOLD = Path(os.path.expanduser(os.environ.get("PIPA_GPU_HOLD", "~/.local/sta
 GPU_HELD = ("A GPU do PC está liberada para outra coisa (\"Limpar PiPA\" no Gabe Link Hub), então não "
             "carrego o modelo agora. Para eu voltar, aperte \"Carregar PiPA\" no hub ou mande "
             "\"despausar\", e depois repita o pedido.")
+PENDING = STATE / "pendente"
+PENDING_MAX_S = 30 * 60  # pipa_saude's CONFIRM_WINDOW_S
+YES = re.compile(r"^(sim|s|pode|isso|ok|okay|confirmo|confirma|confirmado|salva|salve|salvar|registra|registre|"
+                 r"lanca|lance|beleza|blz|certo|correto|exato|perfeito|manda|bora|claro|positivo|yes|ta bom|"
+                 r"ta certo|esta certo|tudo certo)\b")
+# ...unless it also corrects something: "isso não", "sim, mas troca o pão" are not a plain yes
+NOT_YES = re.compile(r"\b(nao|nem|errad\w*|corrig\w*|troca\w*|muda\w*|tira\w*|faltou|falta|menos|mas|porem|espera)\b")
 TIMEOUT = 900
 _lock = threading.Lock()
 
@@ -205,6 +219,65 @@ def command_word(text):
     """The message as a command: lowercase, without the voice bridge's prefix and end punctuation."""
     text = re.sub(r"^\(por voz;[^)]*\)\s*", "", (text or "").strip())
     return re.sub(r"[!.?\s]+$", "", text.lower())
+
+
+def is_yes(text):
+    """The person's message starts by agreeing ("Sim, pode salvar", "isso", "👍")."""
+    text = command_word(text)
+    if text in ("👍", "✅"):
+        return True
+    plain = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
+    return bool(YES.match(plain)) and not NOT_YES.search(plain)
+
+
+def pending_for(session):
+    """(file, preview waiting for this conversation's answer), or None."""
+    if not session:
+        return None
+    path = PENDING / (hashlib.sha1(session.encode()).hexdigest()[:16] + ".json")
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if time.time() - float(data.get("at") or 0) > PENDING_MAX_S:
+        path.unlink(missing_ok=True)
+        return None
+    return path, data
+
+
+def nudge(body, request):
+    """When this message is the person's yes to the preview pipa_saude is waiting on, appends that
+    preview and its arguments to the message and requires a tool call; returns what it did."""
+    messages = body.get("messages") or []
+    if not request["turn"] or not messages or messages[-1].get("role") != "user":
+        return None  # only the first call of a chat turn
+    found = pending_for(request["session"])
+    if not found:
+        return None
+    path, data = found
+    said = hashlib.sha1(request["user"].encode()).hexdigest()[:12]
+    if data.get("answer") not in (None, said) or not is_yes(request["user"]):
+        path.unlink(missing_ok=True)  # answered with something else: no longer waiting
+        return None
+    if data.get("answer") is None:  # the same message again (a retry) keeps it
+        data["answer"] = said
+        try:
+            path.write_text(json.dumps(data, ensure_ascii=False))
+        except OSError:
+            pass
+    note = ("[PiPA check, not written by the person] Your last answer showed this preview and asked for a yes; "
+            "the message above answers it:\n" + str(data.get("preview") or "")[:6000] + "\n"
+            f"If it is a yes to exactly that, nothing is done until you call {data.get('tool') or 'diario'} now with "
+            "exactly these arguments: " + json.dumps(data.get("args") or {}, ensure_ascii=False)
+            + ". If they changed something, call it with the changed list instead (that shows a new preview). "
+            "Never say it is saved before the tool answers.")
+    last = messages[-1]
+    if isinstance(last.get("content"), list):
+        last["content"].append({"type": "text", "text": note})
+    else:
+        last["content"] = f"{last.get('content') or ''}\n\n{note}"
+    body["tool_choice"] = "required"
+    return "pendente"
 
 
 def strip_images(messages):
@@ -353,6 +426,11 @@ class Proxy(BaseHTTPRequestHandler):
                            "content": reply, "paused": "gpu" if reply == GPU_HELD else True,
                            "seconds": round(time.monotonic() - start, 2)})
                 return
+            nudged = nudge(body, request)
+            if nudged:
+                raw = json.dumps(body, ensure_ascii=False).encode()
+                request["nudge"] = nudged
+                request["options"]["tool_choice"] = "required"
         connection = http.client.HTTPConnection(UPSTREAM.hostname, UPSTREAM.port or 80, timeout=TIMEOUT)
         try:
             connection.request(method, path, body=raw or None, headers=headers)

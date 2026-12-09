@@ -40,6 +40,7 @@ back the whole scoped document over the revision it read, as openGym's API asks.
 
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import os
@@ -569,6 +570,63 @@ MEAL_PT = {"breakfast": "café da manhã", "lunch": "almoço", "dinner": "jantar
 # Supplement nutrients worth showing, in the app's units
 SUPP_SHOWN = [("energy", "kcal"), ("protein", "g protein"), ("carbohydrate", "g carbs"), ("fibre", "g fibre"),
               ("creatine", "g creatine"), ("caffeine", "mg caffeine")]
+# A row of a nutrition table (Brazilian or English label), matched without accents, to openNutrition's
+# nutrient code; the first that matches wins. Rows that match none (amino acids, extracts) are kept
+# on the supplement as ingredients and add nothing to the totals.
+LABEL_ROWS = [
+    (r"valor energetico|^energia|^calorias|^energy|^calories", "energy"),
+    (r"acucares adicionados|added sugars", None),
+    (r"^acucares|^sugars?\b|total sugars", "sugars"),
+    (r"^carboidratos?|carbohydrate", "carbohydrate"),
+    (r"proteinas?|^protein", "protein"),
+    (r"gorduras? saturadas?|saturated", "saturated_fat"),
+    (r"gorduras? trans|trans fat", "trans_fat"),
+    (r"monoinsaturad|monounsaturated", "monounsaturated_fat"),
+    (r"poli-?insaturad|polyunsaturated", "polyunsaturated_fat"),
+    (r"^gorduras?( totais| total)?$|^total fat|^fat$|^lipidios", "fat"),
+    (r"^fibras?|^fib(er|re)|dietary fib", "fibre"),
+    (r"^amido|^starch", "starch"),
+    (r"^sodio|^sodium", "sodium"),
+    (r"^potassio|^potassium", "potassium"),
+    (r"^calcio|^calcium", "calcium"),
+    (r"^magnesio|^magnesium", "magnesium"),
+    (r"^fosforo|^phosphorus", "phosphorus"),
+    (r"^ferro|^iron", "iron"),
+    (r"^zinco|^zinc", "zinc"),
+    (r"^cobre|^copper", "copper"),
+    (r"^manganes|^manganese", "manganese"),
+    (r"^selenio|^selenium", "selenium"),
+    (r"^iodo|^iodine", "iodine"),
+    (r"^colesterol|^cholesterol", "cholesterol"),
+    (r"^cafeina|^caffeine", "caffeine"),
+    (r"^vitamina a\b|^vitamin a\b", "vitamin_a"),
+    (r"tiamina|thiamin|vitamina b1\b|vitamin b1\b", "vitamin_b1"),
+    (r"riboflavina|riboflavin|vitamina b2\b|vitamin b2\b", "vitamin_b2"),
+    (r"niacina|niacin|vitamina b3\b|vitamin b3\b", "vitamin_b3"),
+    (r"pantotenico|pantothenic|vitamina b5\b|vitamin b5\b", "vitamin_b5"),
+    (r"vitamina b6\b|vitamin b6\b|piridoxina", "vitamin_b6"),
+    (r"biotina|biotin|vitamina b7\b|vitamin b7\b", "vitamin_b7"),
+    (r"folico|folato|folic|folate|vitamina b9\b|vitamin b9\b", "vitamin_b9"),
+    (r"vitamina b12\b|vitamin b12\b|cobalamina", "vitamin_b12"),
+    (r"^vitamina c\b|^vitamin c\b|acido ascorbico", "vitamin_c"),
+    (r"^vitamina d\d?\b|^vitamin d\d?\b", "vitamin_d"),
+    (r"^vitamina e\b|^vitamin e\b", "vitamin_e"),
+    (r"^vitamina k\d?\b|^vitamin k\d?\b", "vitamin_k"),
+]
+SUPP_FORMS = [(r"softgel|gelatinosa", "softgel"), (r"capsula|capsule", "capsule"), (r"comprimido|tablet|pastilha", "tablet"),
+              (r"liquid|liquido|gotas|shot", "liquid"), (r"goma|gummy|gummies|bala", "gummy"), (r"\bpo\b|powder", "powder")]
+SUPP_CATEGORIES = [(r"creatin", "creatine"), (r"whey|proteina|protein|caseina|casein|albumina", "protein"),
+                   (r"pre[ -]?treino|pre[ -]?workout", "preworkout"), (r"eletrolit|electrolyte|isotonic", "electrolyte"),
+                   (r"multivitamin|polivitamin", "multivitamin"), (r"omega|oleo de peixe|fish oil", "omega3"),
+                   (r"vitamina|vitamin", "vitamin"), (r"magnesio|magnesium|zinco|zinc|calcio|calcium|ferro|iron", "mineral")]
+# Words that make a search look like a supplement: then 'buscar' says to create it from the label
+# rather than use something else (2026-12-08: no BCAA in the catalogue, so the model logged a
+# "Creatine Powder" in its place)
+SUPP_WORDS = {"bcaa", "creatina", "creatine", "whey", "suplemento", "suplementos", "supplement", "glutamina",
+              "glutamine", "alanina", "alanine", "cafeina", "caffeine", "capsula", "capsulas", "multivitaminico",
+              "vitamina", "vitamin", "omega", "colageno", "collagen", "termogenico", "caseina", "casein",
+              "albumina", "hipercalorico", "maltodextrina", "dextrose", "eletrolitos", "inulina", "pretreino",
+              "pre-treino", "aminoacidos", "aminoacido", "leucina", "taurina", "arginina", "citrulina", "zma"}
 
 
 def meal_id(said: Any, slots: list[dict]) -> str | None:
@@ -677,6 +735,8 @@ def _macros(n: dict[str, float]) -> str:
 SEARCH_PAGE = 50
 STOPWORDS = {"a", "ao", "as", "com", "da", "das", "de", "do", "dos", "e", "em", "na", "no", "o", "os",
              "and", "in", "of", "the", "with"}
+# The day of each diary entry and supplement intake shown, by full id: 'apagar' checks it afterwards
+_ENTRY_DAY: dict[str, str] = {}
 # Records that openNutrition marks as wrong (an Open Food Facts label with 5600 kcal/100 g)
 OFF_BAD_FLAGS = {"implausible", "energy_inconsistent"}
 OFF_TRIES = 3
@@ -723,6 +783,43 @@ def _confirmed(what: str, key: str) -> str:
 
 NOT_ANSWERED = ("Still NOT saved: the person hasn't answered since you showed them this. Stop calling tools, "
                 "show them the list and wait for their reply.")
+
+
+def _state_dir() -> Path:
+    return Path(os.environ.get("PIPA_STATE_DIR") or "~/.local/state/pipa").expanduser()
+
+
+def pending_file(session: str) -> Path:
+    """Where the preview waiting for this conversation's answer is kept; pipa-llm-log reads it too."""
+    return _state_dir() / "pendente" / (hashlib.sha1(session.encode()).hexdigest()[:16] + ".json")
+
+
+# The first line of a preview, and of a result that ends the wait for an answer
+PREVIEW_MARKS = ("NOT SAVED YET", "NOT REMOVED YET", "NOT CREATED YET")
+DONE_MARKS = ("Saved to", "Supplements logged", "Nothing new saved", "Removed from", "Created supplement")
+
+
+def _remember_preview(args: dict | None, text: str) -> None:
+    """Keeps the preview shown, with the exact arguments that would carry it out, for pipa-llm-log:
+    when the person's next message is a yes, it shows the model this preview again and requires a
+    tool call. 2026-12-08: after "Sim, isso." the model answered "já está registrada" without
+    calling the tool; its history had been compacted away after a restart, so the request held
+    only the system prompt and the "sim". A result that ends the wait removes the file."""
+    session = _turn()[0]
+    if not session:
+        return
+    path = pending_file(session)
+    try:
+        if args is None:
+            path.unlink(missing_ok=True)
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"session": session, "tool": "diario", "args": args, "preview": text,
+                                   "at": time.time()}, ensure_ascii=False))
+        tmp.replace(path)
+    except OSError:
+        pass
 
 
 def _words(text: Any) -> list[str]:
@@ -955,7 +1052,7 @@ def claude_ready() -> bool:
 
 
 def _claude_log() -> Path:
-    return Path(os.environ.get("PIPA_STATE_DIR") or "~/.local/state/pipa").expanduser() / "claude-calls.jsonl"
+    return _state_dir() / "claude-calls.jsonl"
 
 
 def claude_calls_on(day: date) -> int:
@@ -1233,6 +1330,90 @@ class MealPhotoTool(_HealthTool):
         return text
 
 
+async def supplements_for(termo: str) -> list[dict]:
+    """Supplements for a search: the whole term, then each of its words when nothing has them all
+    (2026-12-08: 'BCAA-10-1-1' found nothing). The person's own come first, then those sharing more
+    of the words."""
+    found: dict[str, dict] = {}
+    for s in (await _on("GET", "/api/v1/supplements", params={"q": termo, "pageSize": 5})).get("items") or []:
+        found[str(s.get("id"))] = s
+    if not any(_match(termo, s)[0] for s in found.values()):
+        for w in dict.fromkeys(w for w in _words(termo) if len(w) >= 3 and not w.isdigit() and w not in STOPWORDS):
+            for s in (await _on("GET", "/api/v1/supplements", params={"q": w, "pageSize": 5})).get("items") or []:
+                found.setdefault(str(s.get("id")), s)
+    want = set(_words(termo))
+
+    def rank(s: dict) -> tuple[bool, int]:
+        return bool(s.get("ownerId")), len(want & set(_words(s.get("name")) + _words(s.get("brand"))))
+
+    return sorted(found.values(), key=rank, reverse=True)[:6]
+
+
+def _label_row(row: Any) -> tuple[dict | None, str]:
+    """One row of a nutrition table as an openNutrition ingredient, or None and why not."""
+    if not isinstance(row, dict):
+        return None, f"{row!r} isn't a row (give nome, quantidade, unidade)"
+    name = str(row.get("nome") or "").strip()
+    unit = str(row.get("unidade") or "").strip().lower().replace("μg", "mcg").replace("µg", "mcg")
+    try:
+        amount = float(row.get("quantidade"))
+    except (TypeError, ValueError):
+        return None, f"{name or row!r}: no number"
+    if not name or amount < 0:
+        return None, f"{name or row!r}: needs a name and a number"
+    key = _norm(re.sub(r"\(.*?\)", " ", name)).lower().strip()
+    key_full = _norm(name).lower()
+    code = next((c for pattern, c in LABEL_ROWS if re.search(pattern, key) or re.search(pattern, key_full)), "")
+    if code == "energy":
+        if unit in ("kj",):
+            return None, f"{name}: give the kcal number of the label, not kJ"
+        unit = "kcal"
+    elif code and unit not in ("g", "mg", "mcg"):
+        return None, f"{name}: the unit must be g, mg or mcg (it was {unit or 'empty'})"
+    if code:
+        return {"name": name, "amount": amount, "unit": unit, "amountBasis": "nutrient", "nutrientCode": code}, ""
+    return {"name": name, "amount": amount, "unit": unit or None, "amountBasis": "ingredient"}, ""
+
+
+def supplement_body(rotulo: Any) -> tuple[dict | None, str]:
+    """The openNutrition supplement for a label the model transcribed, or None and what is wrong."""
+    if not isinstance(rotulo, dict):
+        return None, "Give rotulo: {nome, marca, forma, porcao_quantidade, porcao_unidade, linhas: [...]}."
+    name = str(rotulo.get("nome") or "").strip()[:200]
+    quantity, unit = _num(rotulo.get("porcao_quantidade")), str(rotulo.get("porcao_unidade") or "").strip()
+    rows = rotulo.get("linhas") or []
+    problems = [p for p, ok in ((["nome"], name), (["porcao_quantidade"], quantity > 0), (["porcao_unidade"], unit),
+                                (["linhas"], isinstance(rows, list) and rows)) if not ok]
+    if problems:
+        return None, "Missing in rotulo: " + ", ".join(p[0] for p in problems) + "."
+    ingredients, bad = [], []
+    for row in rows:
+        ing, why = _label_row(row)
+        if ing:
+            ingredients.append(ing)
+        else:
+            bad.append(why)
+    if bad:
+        return None, "Fix these rows of rotulo.linhas: " + "; ".join(bad) + "."
+    if not any(i.get("nutrientCode") == "energy" for i in ingredients):
+        return None, ("No energy row: copy the label's 'Valor energético' in kcal (0 if the label says it has none). "
+                      "If the photo doesn't show it, ask the person.")
+    unit_key = _norm(unit).lower()
+    grams = _num(rotulo.get("porcao_gramas")) or (quantity if unit_key in ("g", "gramas", "grama") else 0)
+    text = _norm(f"{name} {rotulo.get('brand') or rotulo.get('marca') or ''}").lower()
+    form_said = _norm(str(rotulo.get("forma") or "")).lower()
+    form = next((f for pattern, f in SUPP_FORMS if re.search(pattern, form_said or unit_key)), None)
+    form = form or ("powder" if grams and unit_key in ("g", "gramas", "scoop", "dosador", "dosadores") else "other")
+    category = next((c for pattern, c in SUPP_CATEGORIES if re.search(pattern, text)), "other")
+    body = {"name": name, "brand": (str(rotulo.get("marca") or "").strip()[:120] or None), "category": category,
+            "form": form, "servingQuantity": quantity, "servingUnit": "g" if unit_key in ("g", "gramas", "grama")
+            else unit[:20], "servingWeightG": grams or None, "ingredients": ingredients}
+    per = _num(rotulo.get("porcoes_por_embalagem"))
+    if per > 0:
+        body["servingsPerContainer"] = per
+    return body, ""
+
+
 class DiaryTool(_HealthTool):
     @classmethod
     def enabled(cls, ctx: Any) -> bool:
@@ -1258,14 +1439,20 @@ class DiaryTool(_HealthTool):
                 "estimate, that 'buscar' finds next time. The first 'adicionar' only shows what would be saved, with "
                 "the app's kcal: show it to the person and wait; it saves when called again with the same list after "
                 "their yes, in their next message. If it answers that nothing was saved, fix the item it names and "
-                "send the list again; if it says some were saved, never send those again. acao='ver' shows a day's "
-                "entries and supplements with their ids. acao='apagar' removes them by id, also only after the "
-                "person's yes to exactly that.")
+                "send the list again; if it says some were saved, never send those again. One date per call: doses taken "
+                "on two days are two calls. The preview also shows what is already in that meal and that day: "
+                "compare before saving. After saving, the tool reads the diary again and says whether every item "
+                "is there; repeat that check to the person. acao='ver' shows a day's entries and supplements with "
+                "their ids. acao='apagar' removes them by id, also only after the person's yes to exactly that. "
+                "Never log a different product in place of the one the person named, not even as a placeholder. "
+                "acao='criar_suplemento' adds a supplement that isn't in openNutrition, from its label: the numbers "
+                "of the nutrition table in the photo the person sent, or that they typed, per serving; never from "
+                "memory or the web. It shows a preview first and creates it after their yes.")
 
     @property
     def parameters(self) -> dict[str, Any]:
         return {"type": "object", "properties": {
-            "acao": {"type": "string", "enum": ["buscar", "calcular", "adicionar", "ver", "apagar"]},
+            "acao": {"type": "string", "enum": ["buscar", "calcular", "adicionar", "ver", "apagar", "criar_suplemento"]},
             "termo": {"type": "string", "description": "for 'buscar'"},
             "data": {"type": "string", "description": "YYYY-MM-DD; default today"},
             "refeicao": {"type": "string", "description": "the meal, as the person says it or its id: café da manhã "
@@ -1282,24 +1469,54 @@ class DiaryTool(_HealthTool):
                       "(e.g. 'PF médio Cumbuca, frango crocante'); the same name again updates that dish"},
             "nota": {"type": "string", "description": "for 'adicionar' with prato: where the estimate came from"},
             "ids": {"type": "array", "items": {"type": "string"}, "description": "for 'apagar': ids from 'ver'"},
+            "rotulo": {"type": "object", "description": "for 'criar_suplemento': the product's label exactly as "
+                       "printed (photo) or typed by the person, per serving", "properties": {
+                "nome": {"type": "string", "description": "product name, e.g. 'BCAA 10:1:1'"},
+                "marca": {"type": "string"},
+                "forma": {"type": "string", "description": "pó, cápsula, comprimido, softgel, líquido or goma"},
+                "porcao_quantidade": {"type": "number", "description": "the serving as the label says it: 5 (g), 2 (cápsulas)"},
+                "porcao_unidade": {"type": "string", "description": "g, ml, cápsulas, comprimidos, scoop..."},
+                "porcao_gramas": {"type": "number", "description": "weight of one serving in grams, when the label gives it"},
+                "porcoes_por_embalagem": {"type": "number"},
+                "linhas": {"type": "array", "description": "every row of the nutrition table, with its number and "
+                           "unit as printed (kcal, g, mg, mcg); a nutrient the label says it doesn't have is 0",
+                           "items": {"type": "object", "properties": {
+                               "nome": {"type": "string"}, "quantidade": {"type": "number"}, "unidade": {"type": "string"}},
+                               "required": ["nome", "quantidade", "unidade"]}}},
+                "required": ["nome", "porcao_quantidade", "porcao_unidade", "linhas"]},
         }, "required": ["acao"]}
 
     async def execute(self, acao: str, termo: str | None = None, data: str | None = None,
                       refeicao: str | None = None, itens: list | None = None, analise_id: str | None = None,
                       ids: list | None = None, prato: str | None = None, nota: str | None = None,
-                      **kwargs: Any) -> str:
+                      rotulo: dict | None = None, **kwargs: Any) -> str:
+        args = {k: v for k, v in {"acao": acao, "data": data, "refeicao": refeicao, "itens": itens,
+                                  "analise_id": analise_id, "ids": ids, "prato": prato, "nota": nota,
+                                  "rotulo": rotulo}.items() if v not in (None, "", [])}
+        result = await self.run(acao, termo, data, refeicao, itens, analise_id, ids, prato, nota, rotulo)
+        if result.startswith(PREVIEW_MARKS):
+            _remember_preview(args, result)
+        elif result.startswith(DONE_MARKS):
+            _remember_preview(None, result)
+        return result
+
+    async def run(self, acao: str, termo: str | None, data: str | None, refeicao: str | None, itens: list | None,
+                  analise_id: str | None, ids: list | None, prato: str | None, nota: str | None,
+                  rotulo: dict | None) -> str:
         try:
             if acao == "buscar":
                 return await self.search(termo)
             if acao == "calcular":
                 return await self.estimate(itens)
+            if acao == "criar_suplemento":
+                return await self.create_supplement(rotulo)
             day = self.day(data)
             if acao == "ver":
                 return self.show(day, await _on("GET", f"/api/v1/diary/{day.isoformat()}"))
             if acao == "apagar":
                 return await self.remove(ids)
             if acao != "adicionar":
-                return "acao must be 'buscar', 'calcular', 'adicionar', 'ver' or 'apagar'."
+                return "acao must be 'buscar', 'calcular', 'adicionar', 'ver', 'apagar' or 'criar_suplemento'."
             return await self.add(day, refeicao, itens, analise_id, (prato or "").strip()[:120], nota)
         except HealthError as e:
             return f"Couldn't do it: {e}."
@@ -1310,13 +1527,15 @@ class DiaryTool(_HealthTool):
         if not termo:
             return "Give termo to search for."
         foods, every = await catalogue(termo)
-        supps = (await _on("GET", "/api/v1/supplements", params={"q": termo, "pageSize": 5})).get("items") or []
+        supps = await supplements_for(termo)
+        supp_found = any(_match(termo, s)[0] for s in supps)
+        supp_like = any(w in SUPP_WORDS for w in _words(termo))
         words = [w for w in _norm(termo).split() if len(w) > 2]
         dishes = [r for r in (await _on("GET", "/api/v1/recipes")).get("items") or []
                   if words and all(w in _norm(r.get("name") or "") for w in words)]
         # Nothing has all the words (a brand, a packaged product): its label may be in Open Food Facts
         labels, problem = [], ""
-        if not every and not dishes and not any(_match(termo, s)[0] for s in supps):
+        if not every and not dishes and not supp_found:
             labels, problem = await search_off(termo)
         _SEARCHES.append((time.time(), _turn()[0], termo, [str(f.get("name")) for f in (labels or foods)[:3]]))
         del _SEARCHES[:-20]
@@ -1335,7 +1554,12 @@ class DiaryTool(_HealthTool):
         if not lines:
             lines.append(f"Nothing in the food catalogue, Open Food Facts, the saved dishes or the supplements for "
                          f"'{termo}'.")
-        if not every and not dishes and not labels:
+        if supp_like and not supp_found:
+            lines.append(f"No supplement in openNutrition is '{termo}'" + (" (the ones above only share a word)"
+                         if supps else "") + ". Never log another supplement or a food in its place, not even as a "
+                         "placeholder. Ask the person for the label (a photo of the nutrition table, or its numbers) "
+                         "and create it with diario(acao='criar_suplemento', rotulo=...); then log what they took.")
+        elif not every and not dishes and not labels:
             lines.append("None of these has all the words searched. Try the catalogue's English name (a chocolate bar "
                          "is 'candies milk chocolate'; 'chocolate milk' is the drink), the brand and the product, or "
                          "fewer words. If you'd use something similar, tell the person which and wait for their yes."
@@ -1388,6 +1612,9 @@ class DiaryTool(_HealthTool):
 
     @staticmethod
     def show(day: date, d: dict) -> str:
+        for e in [e for m in d.get("meals") or [] for e in m.get("entries") or []] \
+                + ((d.get("drinks") or {}).get("entries") or []) + (d.get("supplementIntakes") or []):
+            _ENTRY_DAY[str(e.get("id"))] = day.isoformat()
         lines = [f"Diary of {day.isoformat()}:"]
         for meal in d.get("meals") or []:
             entries = meal.get("entries") or []
@@ -1425,7 +1652,8 @@ class DiaryTool(_HealthTool):
             return NOT_ANSWERED.replace("saved", "removed")
         if answer == "new":
             return ("NOT REMOVED YET. Ask the person if they want exactly these removed:\n"
-                    + "\n".join(f"- {_ENTRY_TEXT.get(ref, ref[:8])}" for ref in dict.fromkeys(full))
+                    + "\n".join(f"- [{ref[:8]}] {_ENTRY_TEXT.get(ref, '')}"
+                                + (f" ({_ENTRY_DAY[ref]})" if ref in _ENTRY_DAY else "") for ref in dict.fromkeys(full))
                     + "\nRemove only when they say yes in their next message: then call diario(acao='apagar') "
                     "again with the same ids.")
         removed = []
@@ -1433,11 +1661,30 @@ class DiaryTool(_HealthTool):
             path = "/api/v1/intakes/" if _KIND.get(ref) == "intake" else "/api/v1/diary/entries/"
             await _on("DELETE", path + ref)
             removed.append(_ENTRY_TEXT.get(ref, ref[:8]))
-        return "Removed from the diary:\n" + "\n".join(f"- {r}" for r in removed)
+        lines = ["Removed from the diary:"] + [f"- {r}" for r in removed]
+        # read the days again: what was removed must be gone
+        still, unknown = [], [ref for ref in full if ref not in _ENTRY_DAY]
+        for day in sorted({_ENTRY_DAY[ref] for ref in full if ref in _ENTRY_DAY}):
+            try:
+                d = await _on("GET", f"/api/v1/diary/{day}")
+            except (HealthError, httpx.HTTPError) as e:
+                lines.append(f"CHECK FAILED: couldn't read {day} again ({e}); tell the person to look in the app.")
+                continue
+            there = {str(e.get("id")) for m in d.get("meals") or [] for e in m.get("entries") or []}
+            there |= {str(e.get("id")) for e in (d.get("drinks") or {}).get("entries") or []}
+            there |= {str(i.get("id")) for i in d.get("supplementIntakes") or []}
+            still += [ref for ref in full if _ENTRY_DAY.get(ref) == day and ref in there]
+        if still:
+            lines.append("CHECK FAILED, tell the person: still in the diary after removing: "
+                         + ", ".join(_ENTRY_TEXT.get(r, r[:8]) for r in still) + ".")
+        elif len(unknown) < len(full):
+            lines.append("Checked: read the day again and they are gone.")
+        return "\n".join(lines)
 
     @staticmethod
     async def preview(day: date, slot: str | None, foods: list[dict], doses: list[dict], prato: str,
-                      skip: set[int] = frozenset(), again: set[int] = frozenset()) -> str:
+                      skip: set[int] = frozenset(), again: set[int] = frozenset(), seen: dict | None = None,
+                      here: list | None = None, intakes: list | None = None) -> str:
         """What 'adicionar' would save, with the app's numbers, for the person to agree to. skip and
         again are the item numbers (from 0, foods then doses; with prato, 0 is the whole dish)
         already in that meal from the last minutes: skipped, or saved once more because the
@@ -1451,6 +1698,8 @@ class DiaryTool(_HealthTool):
                 return " <- ALREADY IN THIS MEAL (saved in the last minutes): will NOT be saved again"
             if n in again:
                 return " <- already in this meal: will be saved once more, as they said they had another"
+            if seen and n in seen:
+                return f" <- also on this day already: {seen[n]}"
             return ""
 
         if foods:
@@ -1471,6 +1720,15 @@ class DiaryTool(_HealthTool):
         for n, d in enumerate(doses, len(foods)):
             s = _SUPP.get(d["supplementId"]) or {}
             lines.append(f"- [{d['supplementId'][:8]}] {s.get('name')}: {_fmt(d['servings'])} serving(s)" + mark(n))
+        # What is there already, so the person (and the model) can tell a repeat before saving (2026-12-08)
+        if slot:
+            lines.append(f"Already in {meal_label(slot)} on {day.isoformat()}:" + ("" if here else " nothing yet"))
+            lines += [f"  - {_entry_line(e)}" for e in here or []]
+        if doses:
+            lines.append(f"Supplements already logged on {day.isoformat()}:" + ("" if intakes else " none yet"))
+            lines += [f"  - {_intake_line(i)}" for i in intakes or []]
+        if seen or here or (doses and intakes):
+            lines.append("Compare with what is already there: if an item looks logged already, say so and ask.")
         if skip:
             lines.append("Tell them which items are already in this meal and won't be saved twice. If they really had "
                          "another one, call adicionar with repetir=true on that item: that shows a new preview.")
@@ -1544,7 +1802,8 @@ class DiaryTool(_HealthTool):
                     "An id from an earlier conversation may be forgotten (PiPA restarted): search it again "
                     "with diario(acao='buscar') to get a valid one.")
         if prato and not foods:
-            return "Nothing saved: prato needs the dish's foods in itens, with gramas."
+            return ("Nothing saved: supplements don't go in a prato. Leave prato out." if doses
+                    else "Nothing saved: prato needs the dish's foods in itens, with gramas.")
         # 2026-12-08: the model passed prato='almoço' for 16 g of chocolate, which would have saved
         # a dish called "almoço"
         if prato and (len(foods) < 2 or meal_id(prato, await meal_slots())):
@@ -1587,14 +1846,33 @@ class DiaryTool(_HealthTool):
         dup |= {n for n, d in enumerate(doses, len(foods)) if (d["supplementId"], d["servings"]) in taken}
         wanted |= {n for n, a in enumerate(dose_again, len(foods)) if a}
         if answer == "new":
-            return await DiaryTool.preview(day, slot, foods, doses, prato, skip=dup - wanted, again=dup & wanted)
+            intakes = existing.get("supplementIntakes") or []
+
+            def where(match: Any) -> str:
+                return ", ".join(f"{meal_label(str(e.get('mealSlot')))} {_fmt(_num(e.get('amount')))} {e.get('unit') or 'g'}"
+                                 for e in rows if match(e))
+
+            seen: dict[int, str] = {}
+            if prato:
+                seen[0] = where(lambda e: _norm(e.get("name") or "") == _norm(prato))
+            else:
+                for n, f in enumerate(foods):
+                    ref = f.get("foodId") or f.get("recipeId")
+                    seen[n] = where(lambda e, ref=ref: ref in (e.get("foodId"), e.get("recipeId")))
+            for n, d in enumerate(doses, len(foods)):
+                seen[n] = ", ".join(f"{_fmt(_num(i.get('servings')))} serving(s)" for i in intakes
+                                    if i.get("supplementId") == d["supplementId"])
+            seen = {n: w for n, w in seen.items() if w}
+            here = [e for e in rows if slot and e.get("mealSlot") == slot]
+            return await DiaryTool.preview(day, slot, foods, doses, prato, skip=dup - wanted, again=dup & wanted,
+                                           seen=seen, here=here, intakes=intakes)
 
         drop = dup - wanted
         fresh_doses = [d for n, d in enumerate(doses, len(foods)) if n not in drop]
         fresh_foods = ([] if 0 in drop else foods) if prato else [f for n, f in enumerate(foods) if n not in drop]
         skipped = len(drop)
 
-        entries, logged, failed = [], [], None
+        entries, logged, failed, asked = [], [], None, []
         if fresh_foods and prato:
             dish = await DiaryTool.save_dish(prato, fresh_foods)
             weight = _recipe_weight(dish) or round(sum(f["amount"] for f in fresh_foods), 1)
@@ -1603,10 +1881,12 @@ class DiaryTool(_HealthTool):
                 "amount": round(weight, 1), "unit": "g", "estimated": True, "aiAnalysisId": analysis,
                 "note": (nota or "").strip()[:500] or None})
             entries.append(e.get("entry") if isinstance(e, dict) and "entry" in e else e)
+            asked = [round(weight, 1)]
         elif fresh_foods and analysis and all(it.get("foodId") for it in fresh_foods):
             saved = await _on("POST", f"/api/v1/ai/analyses/{analysis}/confirm",
                               body={"date": day.isoformat(), "mealSlot": slot, "items": fresh_foods})
             entries = (saved.get("entries") if isinstance(saved, dict) else saved) or []
+            asked = [it["amount"] for it in fresh_foods] if len(entries) == len(fresh_foods) else [None] * len(entries)
         else:
             for it in fresh_foods:
                 kind = "recipe" if it.get("recipeId") else "search"
@@ -1617,6 +1897,7 @@ class DiaryTool(_HealthTool):
                     failed = f"{(it.get('foodId') or it.get('recipeId'))[:8]} ({err})"
                     break
                 entries.append(e.get("entry") if isinstance(e, dict) and "entry" in e else e)
+            asked = [it["amount"] for it in fresh_foods][:len(entries)]
         if not failed:
             for d in fresh_doses:
                 try:
@@ -1643,6 +1924,115 @@ class DiaryTool(_HealthTool):
         if failed:
             lines.append(f"Stopped at {failed}. The items above ARE saved: never send them again; fix only "
                          "the failed one and the ones after it.")
+        if entries or logged:
+            lines += await DiaryTool.check_saved(day, slot, list(zip(entries, asked + [None] * len(entries))),
+                                                 [(i, d["servings"]) for i, d in zip(logged, fresh_doses)])
+        return "\n".join(lines)
+
+    @staticmethod
+    async def check_saved(day: date, slot: str | None, entries: list[tuple[Any, Any]],
+                          logged: list[tuple[Any, Any]]) -> list[str]:
+        """Reads the day again and checks each saved item: there, in that meal, with that amount. The
+        check Gabriel asked for on 2026-12-08, so a wrong save is caught by the tool, not by him."""
+        try:
+            d = await _on("GET", f"/api/v1/diary/{day.isoformat()}")
+        except (HealthError, httpx.HTTPError) as e:
+            return [f"CHECK FAILED: couldn't read {day.isoformat()} again ({e}); tell the person to look in the app."]
+        rows = {str(e.get("id")): e for m in d.get("meals") or [] for e in m.get("entries") or []}
+        rows.update({str(e.get("id")): e for e in (d.get("drinks") or {}).get("entries") or []})
+        taken = {str(i.get("id")): i for i in d.get("supplementIntakes") or []}
+        for key in list(rows) + list(taken):
+            _ENTRY_DAY[key] = day.isoformat()
+        problems = []
+        for e, amount in entries:
+            if not isinstance(e, dict):
+                continue
+            back, name = rows.get(str(e.get("id"))), e.get("name") or str(e.get("id"))[:8]
+            if not back:
+                problems.append(f"{name} is not in the diary of {day.isoformat()}")
+            elif slot and slot != DRINKS and back.get("mealSlot") and back.get("mealSlot") != slot:
+                problems.append(f"{name} is in {meal_label(str(back.get('mealSlot')))}, not {meal_label(slot)}")
+            elif amount is not None and abs(_num(back.get("amount")) - _num(amount)) > 0.05:
+                problems.append(f"{name} has {_fmt(_num(back.get('amount')))} {back.get('unit') or ''}, not {_fmt(amount)}")
+        for i, servings in logged:
+            if not isinstance(i, dict):
+                continue
+            back = taken.get(str(i.get("id")))
+            name = (i.get("snapshot") or {}).get("name") or str(i.get("id"))[:8]
+            if not back:
+                problems.append(f"{name} is not among the supplements of {day.isoformat()}")
+            elif abs(_num(back.get("servings")) - _num(servings)) > 0.001:
+                problems.append(f"{name} has {_fmt(_num(back.get('servings')))} servings, not {_fmt(servings)}")
+        n = len(entries) + len(logged)
+        out = (["CHECK FAILED, tell the person exactly this: " + "; ".join(problems) + "."] if problems else
+               [f"Checked: read {day.isoformat()} again and the {n} saved item(s) are there as asked."])
+        if entries and slot:
+            out.append(f"{meal_label(slot)} on {day.isoformat()} now has:")
+            out += [f"  - {_entry_line(e)}" for e in rows.values() if e.get("mealSlot") == slot]
+        if logged:
+            out.append(f"Supplements on {day.isoformat()} now:")
+            out += [f"  - {_intake_line(i)}" for i in taken.values()]
+        totals = d.get("totals") or {}
+        combined = ((totals.get("combined") or totals.get("food") or {}).get("totals")) or {}
+        if isinstance(combined.get("energy"), (int, float)):
+            out.append(f"Day total: {round(combined['energy'])} kcal.")
+        return out
+
+    @staticmethod
+    async def create_supplement(rotulo: Any) -> str:
+        """A supplement that isn't in openNutrition, from its label (2026-12-08: no BCAA, so the model
+        logged someone else's 'Creatine Powder' in its place). Only after the person's yes."""
+        body, problem = supplement_body(rotulo)
+        if not body:
+            return "Nothing created. " + problem
+        same = [s for s in await supplements_for(body["name"]) if s.get("ownerId")
+                and _norm(s.get("name") or "") == _norm(body["name"])
+                and (not body["brand"] or not s.get("brand") or _norm(s["brand"]) == _norm(body["brand"]))]
+        if same:
+            return ("Nothing created: the person already has this supplement:\n- " + _supp_line(same[0])
+                    + "\nLog what they took with diario(acao='adicionar', itens=[{alimento_id, gramas or porcoes}]).")
+        answer = _confirmed("suplemento", json.dumps(body, sort_keys=True, ensure_ascii=False))
+        if answer == "again":
+            return NOT_ANSWERED.replace("saved", "created")
+
+        def row(i: dict) -> str:
+            return f"{i['name']} {_fmt(i['amount'])} {i.get('unit') or ''}".strip()
+
+        counted = [row(i) for i in body["ingredients"] if i.get("nutrientCode")]
+        other = [row(i) for i in body["ingredients"] if not i.get("nutrientCode")]
+        serving = f"{_fmt(body['servingQuantity'])} {body['servingUnit']}" + (
+            f" = {_fmt(body['servingWeightG'])} g" if body.get("servingWeightG") and body["servingUnit"] != "g" else "")
+        if answer == "new":
+            return ("NOT CREATED YET. Show the person this and ask if it matches their label:\n"
+                    f"- Supplement: {body['name']}" + (f" ({body['brand']})" if body["brand"] else "")
+                    + f", {body['form']}, 1 serving = {serving}"
+                    + (f", {_fmt(body['servingsPerContainer'])} servings per container"
+                       if body.get("servingsPerContainer") else "") + "\n"
+                    + "- Counted in the day's totals, per serving: " + "; ".join(counted) + "\n"
+                    + ("- Only recorded, not counted in the totals: " + "; ".join(other) + "\n" if other else "")
+                    + "Create it only when they say yes in their next message: then call "
+                    "diario(acao='criar_suplemento') again with exactly the same rotulo. This logs nothing in the "
+                    "diary: after it is created, log what they took with diario(acao='adicionar') (its own preview).")
+        saved = await _on("POST", "/api/v1/supplements", body=body)
+        made = saved.get("supplement") if isinstance(saved, dict) and "supplement" in saved else saved
+        try:
+            back = await _on("GET", f"/api/v1/supplements/{made['id']}")
+            back = back.get("supplement") if isinstance(back, dict) and "supplement" in back else back
+        except (HealthError, httpx.HTTPError):
+            back = None
+        lines = ["Created supplement in openNutrition:", f"- {_supp_line(back or made)}"]
+        sent = {i["nutrientCode"]: i["amount"] for i in body["ingredients"] if i.get("nutrientCode")}
+        got = _supp_nutrients(back or {})
+        if back is None:
+            lines.append("CHECK FAILED: couldn't read it back from openNutrition; tell the person to look in the app.")
+        elif set(sent) - set(got) or abs(got.get("energy", -1) - sent["energy"]) > 0.05:
+            lines.append("CHECK FAILED, tell the person: openNutrition didn't keep "
+                         + ", ".join(sorted(set(sent) - set(got)) or ["the energy"]) + " as on the label.")
+        else:
+            lines.append(f"Checked: read it back and openNutrition counts {_fmt(got['energy'])} kcal per serving and "
+                         f"the {len(sent)} nutrient(s) of the label.")
+        lines.append(f"Now log what they took: diario(acao='adicionar', itens=[{{alimento_id: '{str(made['id'])[:8]}', "
+                     "gramas or porcoes}], data=...), one call per day; it shows its own preview.")
         return "\n".join(lines)
 
 
@@ -1692,7 +2082,7 @@ class ClaudeHelpTool(_HealthTool):
             return await self.product(produto.strip(), motivo, contexto)
         return ("Not sent: ajuda_claude only identifies food: give caminho (a photo refeicao_foto analysed) or "
                 "produto (a food told in words that diario searches didn't find). For anything else, even when the "
-                "person says 'pergunta pro Claude', answer it yourself.")
+                "person says 'pergunta pro Claude', answer it yourself, and tell them you didn't ask Claude and why.")
 
     def _limit_reached(self) -> str:
         limit = int(os.environ.get("PIPA_CLAUDE_MAX_PER_DAY") or 5)
@@ -1746,7 +2136,9 @@ class ClaudeHelpTool(_HealthTool):
                  if chat == session and time.time() - at <= CLAUDE_WINDOW_S]
         if len(tried) < 2:
             return ("Not sent: search with diario(acao='buscar') first, twice with different words (the catalogue's "
-                    "English name, the brand and the product). Claude is only for a food those searches can't find.")
+                    "English name, the brand and the product). Claude is only for a food those searches can't find. "
+                    "If the person asked for Claude and the searches answer it, tell them you didn't need to ask "
+                    "Claude and why.")
         if limit := self._limit_reached():
             return limit
         searches = "\n".join(f"- '{term}': " + ("; ".join(names) or "nothing") for term, names in tried[-6:])
