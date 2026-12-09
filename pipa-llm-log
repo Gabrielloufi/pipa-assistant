@@ -36,6 +36,13 @@ Four things it changes, because every call passes through here:
   Telegram channel drops any /command it doesn't know. The pause is a file
   (~/.local/state/pipa/pausada), so it survives restarts; nanobot's own /stop cancels the
   running task at once, without pausing.
+- The GPU hold: while the file PIPA_GPU_HOLD (~/.local/state/pipa/gpu-liberada) exists, no call
+  reaches the LLM server, because llama-server loads the model for any request that names it.
+  Gabe Link Hub's "Limpar PiPA" creates the file and "Carregar PiPA" removes it, so a game keeps
+  the GPU. A chat message gets a fixed reply saying how to bring PiPA back; nanobot's own work
+  (session compaction, Dream) gets a 503 at once, so it gives up in seconds instead of loading
+  the model on each retry. "despausar" removes the file too. The path is the same for every
+  person's PiPA, since they share the GPU.
 """
 
 import fnmatch
@@ -75,6 +82,10 @@ RESUME_WORDS = {"despausar", "despausa"}
 PAUSED_NOW = "Parei. Não executo mais nada (casa, lembretes, links) até você mandar \"despausar\"."
 PAUSED = "Estou pausada por segurança: não executo nada até você mandar \"despausar\"."
 RESUMED = "Voltei. Pode mandar."
+GPU_HOLD = Path(os.path.expanduser(os.environ.get("PIPA_GPU_HOLD", "~/.local/state/pipa/gpu-liberada")))
+GPU_HELD = ("A GPU do PC está liberada para outra coisa (\"Limpar PiPA\" no Gabe Link Hub), então não "
+            "carrego o modelo agora. Para eu voltar, aperte \"Carregar PiPA\" no hub ou mande "
+            "\"despausar\", e depois repita o pedido.")
 TIMEOUT = 900
 _lock = threading.Lock()
 
@@ -320,6 +331,7 @@ class Proxy(BaseHTTPRequestHandler):
             reply = None
             if word in RESUME_WORDS:
                 PAUSE.unlink(missing_ok=True)
+                GPU_HOLD.unlink(missing_ok=True)
                 reply = RESUMED
             elif word in PAUSE_WORDS and not PAUSE.exists():
                 PAUSE.parent.mkdir(parents=True, exist_ok=True)
@@ -327,10 +339,19 @@ class Proxy(BaseHTTPRequestHandler):
                 reply = PAUSED_NOW
             elif PAUSE.exists():
                 reply = PAUSED
+            elif GPU_HOLD.exists():
+                if not request["turn"]:  # nanobot's own work: an error, never text it would keep
+                    self.refuse_held()
+                    write_log({"time": datetime.now().isoformat(timespec="seconds"), **request, "status": 503,
+                               "error": "GPU liberada", "paused": "gpu",
+                               "seconds": round(time.monotonic() - start, 2)})
+                    return
+                reply = GPU_HELD
             if reply:
                 self.reply_without_model(body, reply)
                 write_log({"time": datetime.now().isoformat(timespec="seconds"), **request, "status": 200,
-                           "content": reply, "paused": True, "seconds": round(time.monotonic() - start, 2)})
+                           "content": reply, "paused": "gpu" if reply == GPU_HELD else True,
+                           "seconds": round(time.monotonic() - start, 2)})
                 return
         connection = http.client.HTTPConnection(UPSTREAM.hostname, UPSTREAM.port or 80, timeout=TIMEOUT)
         try:
@@ -393,6 +414,16 @@ class Proxy(BaseHTTPRequestHandler):
         data = data.encode()
         self.send_response(200)
         self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def refuse_held(self):
+        """503 in the OpenAI error shape, for a call made while the GPU is held."""
+        data = json.dumps({"error": {"code": 503, "type": "gpu_released",
+                                     "message": "GPU released by Gabe Link Hub; the model is not loaded"}}).encode()
+        self.send_response(503)
+        self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -571,11 +602,16 @@ def render_turn(turn, source):
 
 
 def pause_banner():
-    if not PAUSE.exists():
-        return ""
-    since = PAUSE.read_text().split()[0] if PAUSE.read_text().strip() else "?"
-    return (f'<p class="flag" style="font-size:16px">⏸ PiPA pausada desde {html.escape(since)}: '
-            f'não executa nada até receber "despausar".</p>')
+    banners = []
+    for path, text in ((PAUSE, 'PiPA pausada desde {}: não executa nada até receber "despausar".'),
+                       (GPU_HOLD, 'GPU liberada desde {}: a PiPA não carrega o modelo até "Carregar PiPA" '
+                                  'no Gabe Link Hub (ou "despausar").')):
+        try:
+            since = (path.read_text().split() or ["?"])[0]
+        except OSError:
+            continue
+        banners.append(f'<p class="flag" style="font-size:16px">⏸ {html.escape(text.format(since))}</p>')
+    return "".join(banners)
 
 
 def render(calls):

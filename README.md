@@ -362,6 +362,23 @@ in the house, no reminder, no link. A task that was running stops at its next st
   model-call page shows it.
 - nanobot's own **`/stop`** cancels the running task at once, without pausing.
 
+## Leaving the GPU alone: `gpu-liberada`
+
+llama-server loads a model for any request that names it, and nanobot calls the model on its
+own too: it compacts an idle conversation (also right after a restart) and runs Dream every two
+hours, with four tries each. So unloading the model while you play a game lasts only until
+the next try.
+
+While the file `~/.local/state/pipa/gpu-liberada` exists (`PIPA_GPU_HOLD` moves it),
+`pipa-llm-log` sends nothing to the LLM server:
+- a chat or voice message gets a fixed reply saying how to bring PiPA back;
+- nanobot's own work gets a 503 at once, so it gives up in seconds (compaction keeps the raw
+  messages instead of a summary, and Dream tries again later).
+
+Gabe Link Hub creates the file on "Limpar PiPA" and removes it on "Carregar PiPA" (the stack's
+`"hold"`). **despausar** removes it too. Every person's PiPA reads the same file, since they
+share the GPU, and the model-call page shows it.
+
 ## Tool schemas from Home Assistant
 
 Home Assistant describes some numbers as an `allOf` of two types (a fan's percentage is
