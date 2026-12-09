@@ -17,7 +17,7 @@ PIPA_STATE_DIR moves that folder (one per person, when each has their own PiPA),
 PIPA_LLM_LOG_VIEWERS (Tailscale logins, comma separated) lets only them open the page:
 `tailscale serve` says who asks. Requests from the Pi itself carry no login and are let in.
 
-Four things it changes, because every call passes through here:
+What it changes, because every call passes through here:
 - Tool schemas: an `allOf` of plain types (Home Assistant's fan percentage is "integer" and
   "number 0-100") becomes one type. llama.cpp turns that allOf into a grammar that only allows
   `{}`, so the model could never pass the number.
@@ -49,7 +49,19 @@ Four things it changes, because every call passes through here:
   that message gets the preview and the arguments appended, and the call asks for a tool call
   (tool_choice "required"), so the model can't answer "salvei" without saving. 2026-12-08: it did,
   after its history had been compacted away and the request held only the system prompt and the
-  "sim". Any other answer drops the file: the model shows a new preview if something changed.
+  "sim". Any other answer drops the file and gets a note instead: that preview is not saved, and a
+  changed list needs the tool's new preview (a list the model types itself can't be confirmed).
+- A check of the answer (chat turns with tools): the model's whole answer is read before it goes
+  to nanobot. If it says the diary changed ("salvei", "foi registrado") and no tool answered
+  "Saved to", "Supplements logged" or "Removed from" in this turn, or it announces work ("Vou
+  buscar no catálogo...") without asking anything and without a tool call, the same request goes
+  again once with the rejected answer and a note (tool_choice "required" for an announced action
+  or after a yes). If the second answer is still wrong, it goes with a line saying nothing was
+  saved. 2026-12-08: "O almoço de hoje foi salvo no diário" with no call at all, and three "vou
+  buscar" without searching. The cost: Telegram shows the text at once instead of typing it.
+- nanobot's compaction request gets the diary facts: only what the tool confirmed counts as saved,
+  and a preview waiting for a yes stays pending, with its ids. 2026-12-08 the summary wrote "Almoço
+  salvo" from the model's own words while the history held only a preview.
 """
 
 import fnmatch
@@ -100,7 +112,64 @@ YES = re.compile(r"^(sim|s|pode|isso|ok|okay|confirmo|confirma|confirmado|salva|
                  r"ta certo|esta certo|tudo certo)\b")
 # ...unless it also corrects something: "isso não", "sim, mas troca o pão" are not a plain yes
 NOT_YES = re.compile(r"\b(nao|nem|errad\w*|corrig\w*|troca\w*|muda\w*|tira\w*|faltou|falta|menos|mas|porem|espera)\b")
+# pipa_saude's answers when the diary really changed (its DONE_MARKS), each at the start of a line
+DONE_LINE = re.compile(r"^(Saved to|Supplements logged|Nothing new saved|Removed from|Created supplement)\b.*$", re.M)
+# A reply saying the diary changed (accents removed, lowercase): "salvei", "foi registrado", "já lançado"...
+SAID_SAVED = re.compile(r"\b(salv(ei|o|a|os|as|amos|emos|ando)|registr(ei|ad[oa]s?|amos|ando)|"
+                        r"lanc(ei|ad[oa]s?|amos|ando)|adicion(ei|ad[oa]s?|amos|ando)|anot(ei|ad[oa]s?|ando)|"
+                        r"apag(uei|ad[oa]s?|amos|ando)|remov(i|id[oa]s?|emos|endo))\b")
+DIARY_WORDS = re.compile(r"\b(diario|almoco|lanches?|janta|jantar|cafe|refeic\w*|suplement\w*|kcal|comida|"
+                         r"alimentos?|ceia|bebidas?)\b")
+# ...unless the sentence denies it, puts it off or makes it depend on something: "nada foi salvo",
+# "se sim, salvo", "o que seria salvo"
+NOT_SAID = re.compile(r"\b(nao|nada|nenhum\w*|nunca)\b|^(e )?se\b|\b(se sim|se estiver|se for|quando|assim que|"
+                      r"depois que|antes de|seria|seriam|sera|serao|vai ser|vao ser)\b")
+# Words that look like a claim but name a food or a thing: "sem gordura adicionada", "um prato salvo"
+NOT_A_CLAIM = re.compile(r"\b(gordura|acucar(es)?|sal|oleo|leite|manteiga|margarina)\s+adicionad[oa]s?\b|"
+                         r"\bpratos?\s+salvos?\b|\bsem\s+adicao\b")
+# A reply saying it searched or checked when no tool ran in the turn: "consegui encontrar o Milka"
+SAID_LOOKED = re.compile(r"\b(encontrei|achei|consegui (encontrar|achar)|busquei|pesquisei|procurei|consultei|"
+                         r"verifiquei|conferi|chequei)\b")
+# A reply announcing work and then not doing it: "Vou buscar no catálogo..." without a tool call
+PROMISE = re.compile(r"\b(vou|irei|deixa eu|deixe-me|ja vou)\s+(agora\s+|ja\s+|primeiro\s+|entao\s+)?(buscar|"
+                     r"procurar|pesquisar|salvar|registrar|lancar|adicionar|apagar|remover|verificar|conferir|"
+                     r"checar|calcular|consultar|pedir|criar|corrigir|atualizar|ler|tentar|fazer)\b|"
+                     r"\b(buscando|procurando|pesquisando|salvando|registrando|lancando|adicionando|verificando|"
+                     r"calculando|consultando)\b")
+# ...which is fine when the answer waits for the person: a question, "preciso que você me conte"
+ASKS = re.compile(r"\?|\b(preciso que voce|me (diga|conte|mande|envie|confirme|passe|fale)|"
+                  r"pode me (dizer|contar|mandar|enviar|confirmar|passar))\b")
+CHECK_NOTE = {
+    "disse que salvou": (
+        "[PiPA check, not written by the person] Your answer above says something was saved, registered, "
+        "added or removed in the diary, but no tool did that in this turn: no tool answered 'Saved to', "
+        "'Supplements logged' or 'Removed from'. So the diary did not change, whatever earlier messages or a "
+        "summary say. Answer again without saying it is saved. If the person wants it saved, call diario "
+        "now: acao='adicionar' with the ids shows the preview to confirm (search first if you don't have "
+        "the ids); acao='ver' shows what is really in the diary."),
+    "disse que buscou": (
+        "[PiPA check, not written by the person] Your answer above says you searched, found or checked "
+        "something, but no tool was called in this turn, so that did not happen. Call the tool now."),
+    "prometeu sem fazer": (
+        "[PiPA check, not written by the person] Your answer above says you will do something now (search, "
+        "save, check...), but it ended without calling any tool, so nothing would happen and the person "
+        "would wait for nothing. Call the tool now."),
+}
+CHECK_WARNING = {
+    "disse que salvou": "(Conferência automática da PiPA: nada foi salvo no diário nesta resposta. "
+                        "Para salvar, peça de novo e responda sim à prévia.)",
+    "disse que buscou": "(Conferência automática da PiPA: eu disse que procurei, mas não procurei nada. "
+                        "Peça de novo.)",
+    "prometeu sem fazer": "(Conferência automática da PiPA: eu disse que ia fazer, mas não fiz nada. "
+                          "Peça de novo.)",
+}
+COMPACTION = re.compile(r"compact replacement checkpoint", re.I)
 TIMEOUT = 900
+# nanobot drops a streamed call after 90 s without a chunk (NANOBOT_STREAM_IDLE_TIMEOUT_S) and makes
+# it again from the start. checked() holds the answer until it is whole, which at the 4 tok/s of a
+# model half on the CPU took minutes (2026-12-08: the same turn ran three times and none was
+# logged), so while it waits it sends an empty chunk this often
+KEEPALIVE_S = 20
 _lock = threading.Lock()
 
 
@@ -256,9 +325,22 @@ def nudge(body, request):
         return None
     path, data = found
     said = hashlib.sha1(request["user"].encode()).hexdigest()[:12]
-    if data.get("answer") not in (None, said) or not is_yes(request["user"]):
-        path.unlink(missing_ok=True)  # answered with something else: no longer waiting
+    if data.get("answer") not in (None, said):
+        path.unlink(missing_ok=True)  # a newer message than the one that answered it
         return None
+    if not is_yes(request["user"]):
+        # a change or another subject: no longer waiting, but the model must know it wasn't saved
+        # (2026-12-08: "é beef, não pork" got a list typed by the model instead of a new preview, then
+        # "Salvando..." after the yes; a new request got "o leite e o whey que já registrei")
+        path.unlink(missing_ok=True)
+        append_note(messages, (
+            "[PiPA check, not written by the person] Your last answer showed a preview that is NOT saved: "
+            "the message above is not a yes to it:\n" + str(data.get("preview") or "")[:1500] + "\n"
+            f"If the message changes that list, call {data.get('tool') or 'diario'} again with the changed "
+            "list (search first for any new food): only the tool's preview can be confirmed, a list you write "
+            "yourself is not one. If it is about something else, that preview stays unsaved: never say it "
+            "was saved."))
+        return "pendente-mudou"
     if data.get("answer") is None:  # the same message again (a retry) keeps it
         data["answer"] = said
         try:
@@ -271,13 +353,106 @@ def nudge(body, request):
             "exactly these arguments: " + json.dumps(data.get("args") or {}, ensure_ascii=False)
             + ". If they changed something, call it with the changed list instead (that shows a new preview). "
             "Never say it is saved before the tool answers.")
+    append_note(messages, note)
+    body["tool_choice"] = "required"
+    return "pendente"
+
+
+def append_note(messages, note):
+    """Adds a note for the model to the last message (the person's), in place."""
     last = messages[-1]
     if isinstance(last.get("content"), list):
         last["content"].append({"type": "text", "text": note})
     else:
         last["content"] = f"{last.get('content') or ''}\n\n{note}"
-    body["tool_choice"] = "required"
-    return "pendente"
+
+
+def plain(text):
+    """Lowercase ASCII, without the model's <think> block: what the checks below read."""
+    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S)
+    return unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode().lower()
+
+
+def sentences(text):
+    return [s.strip() for s in re.split(r"(?<=[.!?:;])\s+|\n+", text) if s.strip()]
+
+
+def done_in_turn(messages):
+    """The diary tool's confirmations since the person's last message: what really changed."""
+    found = []
+    for message in reversed(messages):
+        if message.get("role") == "user":
+            break
+        if message.get("role") == "tool":
+            found += [m.group(0) for m in DONE_LINE.finditer(text_of(message.get("content")))]
+    return found
+
+
+def tool_in_turn(messages):
+    """Whether any tool answered since the person's last message."""
+    for message in reversed(messages):
+        if message.get("role") == "user":
+            return False
+        if message.get("role") == "tool":
+            return True
+    return False
+
+
+def reply_problem(messages, result, tools):
+    """Why this final answer can't go to the person as it is, or None: it says the diary changed
+    when no tool changed it in this turn (2026-12-08: "O almoço de hoje foi salvo" with no call at
+    all, after a compaction), it says it searched when no tool ran ("consegui encontrar o Milka"),
+    or it announces work ("Vou buscar no catálogo...") and stops without asking anything."""
+    if result.get("tool_calls"):
+        return None
+    text = plain(result.get("content"))
+    if not text.strip():
+        return None
+    said = [s for s in sentences(NOT_A_CLAIM.sub(" ", text)) if not NOT_SAID.search(s)]
+    if ("diario" in tools and DIARY_WORDS.search(text) and not done_in_turn(messages)
+            and any(SAID_SAVED.search(s) for s in said)):
+        return "disse que salvou"
+    if not tool_in_turn(messages) and any(SAID_LOOKED.search(s) for s in said):
+        return "disse que buscou"
+    if not ASKS.search(text) and any(PROMISE.search(s) for s in said):
+        return "prometeu sem fazer"
+    return None
+
+
+def retry_body(body, result, problem, user):
+    """The same request with the rejected answer and a note saying what was wrong with it."""
+    retry = {**body, "messages": list(body.get("messages") or [])
+             + [{"role": "assistant", "content": result.get("content") or ""},
+                {"role": "user", "content": CHECK_NOTE[problem]}]}
+    # a yes wants the save done, and a search or action it talked about wants its tool: a call now
+    retry["tool_choice"] = "auto" if problem == "disse que salvou" and not is_yes(user) else "required"
+    return retry
+
+
+def compaction_note(body):
+    """Appends to nanobot's compaction request what the diary tool really confirmed. 2026-12-08: the
+    summary wrote "Almoço de 8/12 salvo" from the model's own words while the history held only a
+    preview, and that summary was all the model had when the person said yes. True when added."""
+    messages = body.get("messages") or []
+    if not messages or messages[-1].get("role") != "user":
+        return False
+    done = []
+    for message in messages:
+        if message.get("role") == "tool":
+            content = text_of(message.get("content"))
+            for match in DONE_LINE.finditer(content):
+                block = content[match.start():].splitlines()
+                done.append("\n".join([block[0]] + [l for l in block[1:9] if l.startswith("- ")]))
+    confirmed = "\n".join(done)[:3000] or "nothing"
+    note = ("## Diary facts (PiPA check)\n\n"
+            "Write that food or supplements were saved, logged or removed only when a tool result above "
+            "confirms it ('Saved to', 'Supplements logged', 'Removed from', 'Created supplement'); the "
+            "assistant's own words ('salvei', 'registrado', 'foi salvo') are not proof. A preview ('NOT SAVED "
+            "YET', 'NOT REMOVED YET', 'NOT CREATED YET') still waiting for a yes is NOT saved: keep it as "
+            "pending, with its date, meal, item ids and amounts. Confirmed by the tool in this history:\n"
+            + confirmed)
+    append_note(messages, note)
+    return True
 
 
 def strip_images(messages):
@@ -359,6 +534,82 @@ class Stream:
                 "finish": self.finish, "usage": self.usage, "timings": self.timings}
 
 
+def call_upstream(method, path, raw, headers, on_stream=None, stop=None):
+    """One call to the LLM server, read to the end: (status, headers, streamed, its lines or its
+    bytes, the reply rebuilt). on_stream() runs when a 200 stream starts; when stop() turns true
+    (nanobot hung up) the call is dropped, which makes llama-server stop generating."""
+    connection = http.client.HTTPConnection(UPSTREAM.hostname, UPSTREAM.port or 80, timeout=TIMEOUT)
+    try:
+        connection.request(method, path, body=raw or None, headers=headers)
+        upstream = connection.getresponse()
+        if "text/event-stream" in (upstream.getheader("Content-Type") or ""):
+            if on_stream and upstream.status == 200:
+                on_stream()
+            rebuilt, lines = Stream(), []
+            while line := upstream.readline():
+                rebuilt.feed(line.decode("utf-8", "replace"))
+                lines.append(line)
+                if stop and stop():
+                    break
+            return upstream.status, upstream.getheaders(), True, lines, rebuilt.result()
+        data = upstream.read()
+        try:
+            result = result_of(json.loads(data))
+        except ValueError:
+            result = {"content": data[:500].decode("utf-8", "replace")}
+        return upstream.status, upstream.getheaders(), False, data, result
+    finally:
+        connection.close()
+
+
+class Keepalive:
+    """A streamed turn that checked() holds: the 200 and the stream's headers go at once, then an
+    empty chunk (like llama-server's own first one) every KEEPALIVE_S until the answer goes whole.
+    Notices when nanobot has hung up."""
+
+    def __init__(self, handler, model):
+        self.handler, self.gone = handler, False
+        self.lock, self.done = threading.Lock(), threading.Event()
+        chunk = {"id": f"pipa-{int(time.time() * 1000)}", "object": "chat.completion.chunk",
+                 "created": int(time.time()), "model": model,
+                 "choices": [{"index": 0, "delta": {"role": "assistant", "content": None}, "finish_reason": None}]}
+        self.ping = f"data: {json.dumps(chunk)}\n\n".encode()
+        try:
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Cache-Control", "no-cache")
+            handler.send_header("Transfer-Encoding", "chunked")
+            handler.end_headers()
+        except OSError:
+            self.gone = True
+            return
+        self.thread = threading.Thread(target=self.beat, daemon=True)
+        self.thread.start()
+
+    def beat(self):
+        while not self.done.wait(KEEPALIVE_S) and self.write(self.ping):
+            pass
+
+    def write(self, data, raw=False):
+        with self.lock:
+            if self.gone:
+                return False
+            try:
+                self.handler.wfile.write(data if raw else b"%x\r\n%s\r\n" % (len(data), data))
+                self.handler.wfile.flush()
+                return True
+            except OSError:
+                self.gone = True
+                return False
+
+    def finish(self, lines):
+        """Sends the answer's lines and ends the stream; False if nanobot had already gone."""
+        self.done.set()
+        if not self.gone:
+            self.thread.join()
+        return all(self.write(line) for line in lines) and self.write(b"0\r\n\r\n", raw=True)
+
+
 def result_of(reply):
     choice = (reply.get("choices") or [{}])[0]
     message = choice.get("message") or {}
@@ -366,6 +617,25 @@ def result_of(reply):
              for c in message.get("tool_calls") or []]
     return {"content": message.get("content") or "", "tool_calls": calls, "finish": choice.get("finish_reason"),
             "usage": reply.get("usage"), "timings": reply.get("timings")}
+
+
+def answer_bytes(body, text):
+    """(content type, bytes) of an OpenAI-style answer with this text and no tool calls, streamed
+    if it was asked so."""
+    common = {"id": f"pipa-{int(time.time() * 1000)}", "created": int(time.time()), "model": body.get("model")}
+    if body.get("stream"):
+        chunks = [{**common, "object": "chat.completion.chunk",
+                   "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None}]},
+                  {**common, "object": "chat.completion.chunk",
+                   "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}]
+        data = "".join(f"data: {json.dumps(c, ensure_ascii=False)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+        return "text/event-stream", data.encode()
+    data = json.dumps({**common, "object": "chat.completion",
+                       "choices": [{"index": 0, "message": {"role": "assistant", "content": text},
+                                    "finish_reason": "stop"}],
+                       "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}},
+                      ensure_ascii=False)
+    return "application/json", data.encode()
 
 
 class Proxy(BaseHTTPRequestHandler):
@@ -430,7 +700,14 @@ class Proxy(BaseHTTPRequestHandler):
             if nudged:
                 raw = json.dumps(body, ensure_ascii=False).encode()
                 request["nudge"] = nudged
-                request["options"]["tool_choice"] = "required"
+                if body.get("tool_choice"):
+                    request["options"]["tool_choice"] = body["tool_choice"]
+            elif not request["turn"] and COMPACTION.search(request["user"]) and compaction_note(body):
+                raw = json.dumps(body, ensure_ascii=False).encode()
+                request["diary_facts"] = True
+            if request["turn"] and body.get("tools"):
+                self.checked(method, path, raw, headers, body, request, start)
+                return
         connection = http.client.HTTPConnection(UPSTREAM.hostname, UPSTREAM.port or 80, timeout=TIMEOUT)
         try:
             connection.request(method, path, body=raw or None, headers=headers)
@@ -472,24 +749,111 @@ class Proxy(BaseHTTPRequestHandler):
             write_log({"time": datetime.now().isoformat(timespec="seconds"), **request, "status": upstream.status,
                        **(result or {}), "seconds": round(time.monotonic() - start, 2)})
 
+    def checked(self, method, path, raw, headers, body, request, start):
+        """A chat turn: the model's whole answer is read before anything goes to nanobot, so an answer
+        that claims a save no tool made, or announces work and stops, is asked again once (the
+        retry's answer replaces it). Costs Telegram's typing effect: the text arrives at once."""
+        def log(**fields):
+            write_log({"time": datetime.now().isoformat(timespec="seconds"), **request, **fields,
+                       **({"client_gone": True} if keep and keep.gone else {}),
+                       "seconds": round(time.monotonic() - start, 2)})
+
+        keep = None
+
+        def keep_waiting():
+            nonlocal keep
+            if keep is None and body.get("stream"):
+                keep = Keepalive(self, body.get("model"))
+
+        def gone():
+            return bool(keep and keep.gone)
+
+        def send(reply):
+            """An answer read whole: into the stream already open, or as the LLM server gave it."""
+            if keep:
+                keep.finish(reply[3])
+                return
+            try:
+                self.send_whole(reply)
+            except OSError:
+                keep_gone_without_stream()
+
+        def send_text(text):
+            if keep:
+                keep.finish([answer_bytes(body, text)[1]])
+                return
+            try:
+                self.reply_without_model(body, text)
+            except OSError:
+                keep_gone_without_stream()
+
+        def keep_gone_without_stream():
+            nonlocal keep
+            keep = type("Gone", (), {"gone": True})()
+
+        try:
+            first = call_upstream(method, path, raw, headers, keep_waiting, gone)
+        except (OSError, http.client.HTTPException) as err:
+            if keep:
+                send_text(f"(Conex\u00e3o com o modelo caiu: {err})")
+            else:
+                self.send_error(502, f"LLM server unreachable: {err}")
+            log(error=str(err))
+            return
+        result = first[4]
+        if gone():  # nanobot hung up while the model answered: nothing more to do for it
+            log(status=first[0], **result)
+            return
+        problem = reply_problem(body.get("messages") or [], result, request["tools"]) if first[0] == 200 else None
+        if not problem:
+            send(first)
+            log(status=first[0], **result)
+            return
+        retry = retry_body(body, result, problem, request["user"])
+        check = {"check": problem, "first_reply": (result.get("content") or "")[:2000],
+                 "retry_tool_choice": retry["tool_choice"]}
+        try:
+            second = call_upstream(method, path, json.dumps(retry, ensure_ascii=False).encode(), headers,
+                                   keep_waiting, gone)
+        except (OSError, http.client.HTTPException) as err:
+            second, check["retry_error"] = None, str(err)
+        if gone():
+            log(status=200, **(second[4] if second else result), **check)
+            return
+        if second and second[0] == 200 and second[2] == first[2] \
+                and not reply_problem(retry["messages"], second[4], request["tools"]):
+            send(second)
+            log(status=200, **second[4], **check, retried=True)
+            return
+        # still wrong, or the retry failed: the answer goes with a line saying what really happened
+        base = (second[4] if second and second[0] == 200 and (second[4].get("content") or "").strip()
+                else result)
+        text = f"{(base.get('content') or '').strip()}\n\n{CHECK_WARNING[problem]}"
+        send_text(text)
+        log(status=200, **{**base, "content": text, "tool_calls": []}, **check, warned=True)
+
+    def send_whole(self, reply):
+        """Sends an answer read whole by call_upstream, the way the LLM server gave it."""
+        status, headers, streaming, payload, _ = reply
+        self.send_response(status)
+        for key, value in headers:
+            if key.lower() not in ("transfer-encoding", "connection", "content-length"):
+                self.send_header(key, value)
+        if streaming:
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for line in payload:
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(line), line))
+            self.wfile.write(b"0\r\n\r\n")
+        else:
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+        self.wfile.flush()
+
     def reply_without_model(self, body, text):
         """An OpenAI-style answer with this text and no tool calls, streamed if it was asked so."""
-        common = {"id": f"pipa-{int(time.time() * 1000)}", "created": int(time.time()), "model": body.get("model")}
-        if body.get("stream"):
-            chunks = [{**common, "object": "chat.completion.chunk",
-                       "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None}]},
-                      {**common, "object": "chat.completion.chunk",
-                       "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}]
-            data = "".join(f"data: {json.dumps(c, ensure_ascii=False)}\n\n" for c in chunks) + "data: [DONE]\n\n"
-            kind = "text/event-stream"
-        else:
-            data = json.dumps({**common, "object": "chat.completion",
-                               "choices": [{"index": 0, "message": {"role": "assistant", "content": text},
-                                            "finish_reason": "stop"}],
-                               "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}},
-                              ensure_ascii=False)
-            kind = "application/json"
-        data = data.encode()
+        kind, data = answer_bytes(body, text)
         self.send_response(200)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(data)))
@@ -661,6 +1025,10 @@ def render_turn(turn, source):
     steps = "".join(f'<div class="step meta">↳ o modelo resumiu a página ({c.get("seconds", "?")} s)</div>'
                     if is_subcall(c) else "".join(tool_line(t) for t in c.get("tool_calls") or [])
                     for c in turn)
+    steps += "".join(f'<div class="step meta">↳ conferência: {html.escape(c["check"])}; '
+                     f'{"refeita" if c.get("retried") else "foi com aviso"} '
+                     f'(antes: {html.escape((c.get("first_reply") or "")[:160])})</div>'
+                     for c in turn if c.get("check"))
     reply = last.get("content") or ""
     used_tool = any(c.get("tool_calls") for c in turn)
     flag = ('<span class="flag">diz que fez algo sem chamar ferramenta</span>'
