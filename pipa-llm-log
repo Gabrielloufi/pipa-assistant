@@ -113,11 +113,11 @@ YES = re.compile(r"^(sim|s|pode|isso|ok|okay|confirmo|confirma|confirmado|salva|
 # ...unless it also corrects something: "isso não", "sim, mas troca o pão" are not a plain yes
 NOT_YES = re.compile(r"\b(nao|nem|errad\w*|corrig\w*|troca\w*|muda\w*|tira\w*|faltou|falta|menos|mas|porem|espera)\b")
 # pipa_saude's answers when the diary really changed (its DONE_MARKS), each at the start of a line
-DONE_LINE = re.compile(r"^(Saved to|Supplements logged|Nothing new saved|Removed from|Created supplement)\b.*$", re.M)
+DONE_LINE = re.compile(r"^(Saved to|Supplements logged|Nothing new saved|Removed from|Created supplement|Created food)\b.*$", re.M)
 # A reply saying the diary changed (accents removed, lowercase): "salvei", "foi registrado", "já lançado"...
 SAID_SAVED = re.compile(r"\b(salv(ei|o|a|os|as|amos|emos|ando)|registr(ei|ad[oa]s?|amos|ando)|"
                         r"lanc(ei|ad[oa]s?|amos|ando)|adicion(ei|ad[oa]s?|amos|ando)|anot(ei|ad[oa]s?|ando)|"
-                        r"apag(uei|ad[oa]s?|amos|ando)|remov(i|id[oa]s?|emos|endo))\b")
+                        r"apag(uei|ad[oa]s?|amos|ando)|remov(i|id[oa]s?|emos|endo)|cri(ei|amos|ad[oa]s?))\b")
 DIARY_WORDS = re.compile(r"\b(diario|almoco|lanches?|janta|jantar|cafe|refeic\w*|suplement\w*|kcal|comida|"
                          r"alimentos?|ceia|bebidas?)\b")
 # ...unless the sentence denies it, puts it off or makes it depend on something: "nada foi salvo",
@@ -139,6 +139,10 @@ PROMISE = re.compile(r"\b(vou|irei|deixa eu|deixe-me|ja vou)\s+(agora\s+|ja\s+|p
 # ...which is fine when the answer waits for the person: a question, "preciso que você me conte"
 ASKS = re.compile(r"\?|\b(preciso que voce|me (diga|conte|mande|envie|confirme|passe|fale)|"
                   r"pode me (dizer|contar|mandar|enviar|confirmar|passar))\b")
+# An answer that presents a list to confirm (accents removed, lowercase), and the note nudge() leaves
+# when the person's message wasn't a yes to the waiting preview
+PREVIEW_LIKE = re.compile(r"\b(previa|kcal)\b")
+NOT_A_YES_NOTE = "the message above is not a yes to it"
 CHECK_NOTE = {
     "disse que salvou": (
         "[PiPA check, not written by the person] Your answer above says something was saved, registered, "
@@ -150,6 +154,11 @@ CHECK_NOTE = {
     "disse que buscou": (
         "[PiPA check, not written by the person] Your answer above says you searched, found or checked "
         "something, but no tool was called in this turn, so that did not happen. Call the tool now."),
+    "previa sem ferramenta": (
+        "[PiPA check, not written by the person] Your answer above shows a list to confirm that you wrote "
+        "yourself: no tool made it in this turn. A yes to it would not save or create what it shows, only the "
+        "tool's last preview. Call the tool now with what the person asked to change; its preview is the one "
+        "they must see."),
     "prometeu sem fazer": (
         "[PiPA check, not written by the person] Your answer above says you will do something now (search, "
         "save, check...), but it ended without calling any tool, so nothing would happen and the person "
@@ -162,6 +171,8 @@ CHECK_WARNING = {
                         "Peça de novo.)",
     "prometeu sem fazer": "(Conferência automática da PiPA: eu disse que ia fazer, mas não fiz nada. "
                           "Peça de novo.)",
+    "previa sem ferramenta": "(Conferência automática da PiPA: essa lista fui eu que escrevi, não veio da "
+                             "ferramenta. Não responda sim a ela: peça a mudança de novo.)",
 }
 COMPACTION = re.compile(r"compact replacement checkpoint", re.I)
 TIMEOUT = 900
@@ -402,7 +413,8 @@ def reply_problem(messages, result, tools):
     """Why this final answer can't go to the person as it is, or None: it says the diary changed
     when no tool changed it in this turn (2026-12-08: "O almoço de hoje foi salvo" with no call at
     all, after a compaction), it says it searched when no tool ran ("consegui encontrar o Milka"),
-    or it announces work ("Vou buscar no catálogo...") and stops without asking anything."""
+    it answers a change to a preview with a list it wrote itself, or it announces work ("Vou buscar
+    no catálogo...") and stops without asking anything."""
     if result.get("tool_calls"):
         return None
     text = plain(result.get("content"))
@@ -414,6 +426,12 @@ def reply_problem(messages, result, tools):
         return "disse que salvou"
     if not tool_in_turn(messages) and any(SAID_LOOKED.search(s) for s in said):
         return "disse que buscou"
+    # 2026-12-08: asked to add a brand to a preview, it wrote "Aqui está a nova prévia" itself; a yes
+    # to that would have confirmed the tool's old preview, without the brand
+    last_user = next((text_of(m.get("content")) for m in reversed(messages) if m.get("role") == "user"), "")
+    if (NOT_A_YES_NOTE in last_user and not tool_in_turn(messages) and PREVIEW_LIKE.search(text)
+            and ASKS.search(text)):
+        return "previa sem ferramenta"
     if not ASKS.search(text) and any(PROMISE.search(s) for s in said):
         return "prometeu sem fazer"
     return None

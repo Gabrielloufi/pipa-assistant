@@ -575,7 +575,7 @@ SUPP_SHOWN = [("energy", "kcal"), ("protein", "g protein"), ("carbohydrate", "g 
 # on the supplement as ingredients and add nothing to the totals.
 LABEL_ROWS = [
     (r"valor energetico|^energia|^calorias|^energy|^calories", "energy"),
-    (r"acucares adicionados|added sugars", None),
+    (r"acucares adicion|added sugars", None),  # "adicionados" and "adicionais" (BT Nit)
     (r"^acucares|^sugars?\b|total sugars", "sugars"),
     (r"^carboidratos?|carbohydrate", "carbohydrate"),
     (r"proteinas?|^protein", "protein"),
@@ -749,6 +749,35 @@ _PENDING: dict[str, dict] = {}
 CONFIRM_WINDOW_S = 30 * 60
 
 
+# The same test as pipa-llm-log's is_yes: a message that starts by agreeing, without a correction
+YES = re.compile(r"^(sim|s|pode|isso|ok|okay|confirmo|confirma|confirmado|salva|salve|salvar|registra|registre|"
+                 r"lanca|lance|cria|crie|criar|beleza|blz|certo|correto|exato|perfeito|manda|bora|claro|positivo|"
+                 r"yes|ta bom|ta certo|esta certo|tudo certo)\b")
+NOT_YES = re.compile(r"\b(nao|nem|errad\w*|corrig\w*|troca\w*|muda\w*|tira\w*|faltou|falta|menos|mas|porem|espera|"
+                     r"inclu\w*|coloca\w*|chama\w*|de novo|outra vez)\b")
+
+
+def _person_said() -> str | None:
+    """The person's own message in this turn; None in nanobot's own turns (reminders, memory)."""
+    try:
+        from nanobot.agent.tools.context import current_request_context
+        ctx = current_request_context()
+    except Exception:
+        return None
+    return None if ctx is None else ctx.original_user_text
+
+
+def _is_yes(text: str | None) -> bool:
+    if not text:
+        return False
+    text = re.sub(r"^\(por voz;[^)]*\)\s*", "", text.strip())
+    text = re.sub(r"[!.?\s]+$", "", text.lower())
+    if text in ("👍", "✅"):
+        return True
+    plain = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
+    return bool(YES.match(plain)) and not NOT_YES.search(plain)
+
+
 def _turn() -> tuple[str, str]:
     """(conversation, message) being handled, from nanobot's request context; ("", "") outside it."""
     try:
@@ -763,17 +792,25 @@ def _turn() -> tuple[str, str]:
 
 
 def _confirmed(what: str, key: str) -> str:
-    """'yes' when this exact change was shown in an earlier message of this conversation, so the
-    person has answered since; 'again' when it was shown in this same message (they haven't
-    answered yet); 'new' otherwise, and it is kept as the one waiting.
+    """'yes' when this exact change was shown in an earlier message of this conversation and the
+    person's message since is a yes; 'again' when it was shown in this same message (they haven't
+    answered yet); 'not-yes' when their newer message isn't a plain yes (it stays waiting); 'new'
+    otherwise, and it is kept as the one waiting.
 
     2026-12-08: the 9B model saved 16 g of a strawberry Milka (the first search result) and a
-    banana without asking, though SOUL.md says to save only after a yes. The rule is kept here."""
+    banana without asking, though SOUL.md says to save only after a yes. The rule is kept here.
+    Later that day, asked to add the brand to a food's preview, it sent the same call again
+    without it, and a repeat in a later message counted as the yes: it was created (PIPA-48)."""
     session, turn = _turn()
     slot = f"{what}:{session}"
     waiting = _PENDING.get(slot)
     if waiting and waiting["key"] == key and time.time() - waiting["at"] <= CONFIRM_WINDOW_S:
         if turn and waiting["turn"] != turn:
+            said = _person_said()
+            if not _is_yes(said):
+                waiting["turn"] = turn
+                waiting["said"] = (said or "").strip()[:160]
+                return "not-yes"
             del _PENDING[slot]
             return "yes"
         return "again"
@@ -783,6 +820,15 @@ def _confirmed(what: str, key: str) -> str:
 
 NOT_ANSWERED = ("Still NOT saved: the person hasn't answered since you showed them this. Stop calling tools, "
                 "show them the list and wait for their reply.")
+
+
+def _waiting(answer: str, done: str = "saved") -> str:
+    """What the model is told when it repeats a change that isn't confirmed."""
+    if answer == "again":
+        return NOT_ANSWERED.replace("saved", done)
+    return (f"Still NOT {done}: the person's last message is not a plain yes to this preview. If they asked "
+            f"for a change, make it and call again with the changed list or rotulo: that shows a new preview. "
+            f"Otherwise answer them and wait for their yes. Don't tell them it was {done}.")
 
 
 def _state_dir() -> Path:
@@ -796,7 +842,8 @@ def pending_file(session: str) -> Path:
 
 # The first line of a preview, and of a result that ends the wait for an answer
 PREVIEW_MARKS = ("NOT SAVED YET", "NOT REMOVED YET", "NOT CREATED YET")
-DONE_MARKS = ("Saved to", "Supplements logged", "Nothing new saved", "Removed from", "Created supplement")
+DONE_MARKS = ("Saved to", "Supplements logged", "Nothing new saved", "Removed from", "Created supplement",
+              "Created food")
 
 
 def _remember_preview(args: dict | None, text: str) -> None:
@@ -1414,6 +1461,75 @@ def supplement_body(rotulo: Any) -> tuple[dict | None, str]:
     return body, ""
 
 
+# What openNutrition keeps of a food (what its own "new food" form sends), per 100 g or 100 ml, in the
+# unit it stores; a label's other rows (calcium, polyols...) are shown in the preview and not stored
+FOOD_KEPT = {"energy": "kcal", "protein": "g", "carbohydrate": "g", "sugars": "g", "fat": "g",
+             "saturated_fat": "g", "fibre": "g", "sodium": "mg"}
+FOOD_SHOWN = [("energy", "kcal"), ("protein", "g protein"), ("carbohydrate", "g carbs"), ("sugars", "g sugars"),
+              ("fat", "g fat"), ("saturated_fat", "g saturated fat"), ("fibre", "g fibre"), ("sodium", "mg sodium")]
+_IN_GRAMS = {"g": 1.0, "mg": 0.001, "mcg": 0.000001}
+_G_OR_ML = ("g", "grama", "gramas", "ml", "mililitro", "mililitros")
+
+
+def food_body(rotulo: Any) -> tuple[dict | None, str, list[str]]:
+    """The openNutrition food for a label the model transcribed, or None and what is wrong; also the
+    label's rows openNutrition doesn't keep (2026-12-08: a yogurt and a granola Gabriel eats often)."""
+    if not isinstance(rotulo, dict):
+        return None, ("Give rotulo: {nome, marca, porcao_nome, porcao_quantidade, porcao_unidade, porcao_gramas, "
+                      "valores_por, linhas: [...]}."), []
+    name = str(rotulo.get("nome") or "").strip()[:200]
+    unit = _norm(str(rotulo.get("porcao_unidade") or "")).lower().strip()
+    quantity = _num(rotulo.get("porcao_quantidade"))
+    basis = "ml" if unit in ("ml", "mililitro", "mililitros") else "g"
+    weight = _num(rotulo.get("porcao_gramas")) or (quantity if unit in _G_OR_ML else 0)
+    # 2026-12-08: with a yes/no "por_100" the 9B model left it out and per-100 g values were divided by
+    # the serving; naming the column is a choice it has to make
+    column = _norm(str(rotulo.get("valores_por") or "")).lower().replace(" ", "")
+    per_100 = column in ("100g", "100ml", "100") or rotulo.get("por_100") is True
+    rows = rotulo.get("linhas") or []
+    missing = [k for k, ok in (("nome", name), ("linhas", isinstance(rows, list) and rows),
+                               ("porcao_gramas (what one serving weighs on the label)", weight > 0)) if not ok]
+    if missing:
+        return None, "Missing in rotulo: " + ", ".join(missing) + ".", []
+    if not per_100 and column not in ("porcao", "porcoes", "serving"):
+        return None, ("Say which column of the label linhas come from: valores_por='100 g' (the 100 g or 100 ml "
+                      "column) or 'porção' (one serving). Brazilian labels print both; copy the 100 g one."), []
+    nutrients: dict[str, float] = {}
+    other, bad = [], []
+    for row in rows:
+        ing, why = _label_row(row)
+        if not ing:
+            bad.append(why)
+            continue
+        code = ing.get("nutrientCode")
+        if code not in FOOD_KEPT:
+            other.append(f"{ing['name']} {_fmt(ing['amount'])} {ing.get('unit') or ''}".strip())
+            continue
+        if code in nutrients:  # the first row for it, as printed
+            continue
+        amount, got = ing["amount"], ing.get("unit") or ""
+        if code == "energy":
+            value = amount
+        elif got in _IN_GRAMS:
+            value = amount * _IN_GRAMS[got] * (1000 if code == "sodium" else 1)
+        else:
+            bad.append(f"{ing['name']}: the unit must be g, mg or mcg")
+            continue
+        nutrients[code] = value if per_100 else value * 100 / weight
+    if bad:
+        return None, "Fix these rows of rotulo.linhas: " + "; ".join(bad) + ".", []
+    if "energy" not in nutrients:
+        return None, ("No energy row: copy the label's 'Valor energético' in kcal. If the photo doesn't show it, "
+                      "ask the person."), []
+    serving = (str(rotulo.get("porcao_nome") or "").strip()[:60]
+               or f"{_fmt(quantity or weight)} {str(rotulo.get('porcao_unidade') or basis).strip()}")
+    body = {"name": name, "brand": str(rotulo.get("marca") or "").strip()[:120] or None, "barcode": None,
+            "basisUnit": basis, "nutrients": {k: round(v, 4) for k, v in nutrients.items()},
+            "servings": [{"label": serving, "quantity": weight, "unit": basis}], "packageQuantity": None}
+    other.insert(0, f"read from the label's {'100 ' + basis if per_100 else 'serving (' + _fmt(weight) + ' ' + basis + ')'} column")
+    return body, "", other
+
+
 class DiaryTool(_HealthTool):
     @classmethod
     def enabled(cls, ctx: Any) -> bool:
@@ -1447,12 +1563,16 @@ class DiaryTool(_HealthTool):
                 "Never log a different product in place of the one the person named, not even as a placeholder. "
                 "acao='criar_suplemento' adds a supplement that isn't in openNutrition, from its label: the numbers "
                 "of the nutrition table in the photo the person sent, or that they typed, per serving; never from "
-                "memory or the web. It shows a preview first and creates it after their yes.")
+                "memory or the web. It shows a preview first and creates it after their yes. "
+                "acao='criar_alimento' does the same for a packaged food that isn't in the catalogue nor in Open Food "
+                "Facts (a yogurt, a granola): rotulo with the label's rows, its serving, and valores_por: the "
+                "column you copied ('100 g' or 'porção').")
 
     @property
     def parameters(self) -> dict[str, Any]:
         return {"type": "object", "properties": {
-            "acao": {"type": "string", "enum": ["buscar", "calcular", "adicionar", "ver", "apagar", "criar_suplemento"]},
+            "acao": {"type": "string", "enum": ["buscar", "calcular", "adicionar", "ver", "apagar", "criar_suplemento",
+                                                   "criar_alimento"]},
             "termo": {"type": "string", "description": "for 'buscar'"},
             "data": {"type": "string", "description": "YYYY-MM-DD; default today"},
             "refeicao": {"type": "string", "description": "the meal, as the person says it or its id: café da manhã "
@@ -1469,8 +1589,8 @@ class DiaryTool(_HealthTool):
                       "(e.g. 'PF médio Cumbuca, frango crocante'); the same name again updates that dish"},
             "nota": {"type": "string", "description": "for 'adicionar' with prato: where the estimate came from"},
             "ids": {"type": "array", "items": {"type": "string"}, "description": "for 'apagar': ids from 'ver'"},
-            "rotulo": {"type": "object", "description": "for 'criar_suplemento': the product's label exactly as "
-                       "printed (photo) or typed by the person, per serving", "properties": {
+            "rotulo": {"type": "object", "description": "for 'criar_suplemento' and 'criar_alimento': the product's "
+                       "label exactly as printed (photo) or typed by the person, per serving", "properties": {
                 "nome": {"type": "string", "description": "product name, e.g. 'BCAA 10:1:1'"},
                 "marca": {"type": "string"},
                 "forma": {"type": "string", "description": "pó, cápsula, comprimido, softgel, líquido or goma"},
@@ -1478,6 +1598,11 @@ class DiaryTool(_HealthTool):
                 "porcao_unidade": {"type": "string", "description": "g, ml, cápsulas, comprimidos, scoop..."},
                 "porcao_gramas": {"type": "number", "description": "weight of one serving in grams, when the label gives it"},
                 "porcoes_por_embalagem": {"type": "number"},
+                "porcao_nome": {"type": "string", "description": "for 'criar_alimento': the serving's household "
+                                "measure as printed, e.g. '1 unidade', '1/2 xícara de chá'"},
+                "valores_por": {"type": "string", "enum": ["100 g", "porção"], "description": "for 'criar_alimento', "
+                                "required there: the label column linhas were copied from. Brazilian labels print "
+                                "both; prefer '100 g'"},
                 "linhas": {"type": "array", "description": "every row of the nutrition table, with its number and "
                            "unit as printed (kcal, g, mg, mcg); a nutrient the label says it doesn't have is 0",
                            "items": {"type": "object", "properties": {
@@ -1510,13 +1635,16 @@ class DiaryTool(_HealthTool):
                 return await self.estimate(itens)
             if acao == "criar_suplemento":
                 return await self.create_supplement(rotulo)
+            if acao == "criar_alimento":
+                return await self.create_food(rotulo)
             day = self.day(data)
             if acao == "ver":
                 return self.show(day, await _on("GET", f"/api/v1/diary/{day.isoformat()}"))
             if acao == "apagar":
                 return await self.remove(ids)
             if acao != "adicionar":
-                return "acao must be 'buscar', 'calcular', 'adicionar', 'ver', 'apagar' or 'criar_suplemento'."
+                return ("acao must be 'buscar', 'calcular', 'adicionar', 'ver', 'apagar', 'criar_suplemento' or "
+                        "'criar_alimento'.")
             return await self.add(day, refeicao, itens, analise_id, (prato or "").strip()[:120], nota)
         except HealthError as e:
             return f"Couldn't do it: {e}."
@@ -1648,8 +1776,8 @@ class DiaryTool(_HealthTool):
             return (f"Nothing removed: {', '.join(unknown)} isn't an id from diario(acao='ver'). "
                     "Look at the day again and use the ids in brackets.")
         answer = _confirmed("apagar", json.dumps(sorted(set(full))))
-        if answer == "again":
-            return NOT_ANSWERED.replace("saved", "removed")
+        if answer in ("again", "not-yes"):
+            return _waiting(answer, "removed")
         if answer == "new":
             return ("NOT REMOVED YET. Ask the person if they want exactly these removed:\n"
                     + "\n".join(f"- [{ref[:8]}] {_ENTRY_TEXT.get(ref, '')}"
@@ -1825,8 +1953,8 @@ class DiaryTool(_HealthTool):
                                           for f, a in zip(foods, food_again)),
                           "doses": sorted((d["supplementId"], d["servings"], a) for d, a in zip(doses, dose_again))})
         answer = _confirmed("adicionar", key)
-        if answer == "again":
-            return NOT_ANSWERED
+        if answer in ("again", "not-yes"):
+            return _waiting(answer)
 
         # Already in this meal from the last minutes: a retry after an error or a timeout must not
         # save it twice, but a second burger the person really had must go in (2026-12-08, the
@@ -1992,8 +2120,8 @@ class DiaryTool(_HealthTool):
             return ("Nothing created: the person already has this supplement:\n- " + _supp_line(same[0])
                     + "\nLog what they took with diario(acao='adicionar', itens=[{alimento_id, gramas or porcoes}]).")
         answer = _confirmed("suplemento", json.dumps(body, sort_keys=True, ensure_ascii=False))
-        if answer == "again":
-            return NOT_ANSWERED.replace("saved", "created")
+        if answer in ("again", "not-yes"):
+            return _waiting(answer, "created")
 
         def row(i: dict) -> str:
             return f"{i['name']} {_fmt(i['amount'])} {i.get('unit') or ''}".strip()
@@ -2033,6 +2161,65 @@ class DiaryTool(_HealthTool):
                          f"the {len(sent)} nutrient(s) of the label.")
         lines.append(f"Now log what they took: diario(acao='adicionar', itens=[{{alimento_id: '{str(made['id'])[:8]}', "
                      "gramas or porcoes}], data=...), one call per day; it shows its own preview.")
+        return "\n".join(lines)
+
+    @staticmethod
+    async def create_food(rotulo: Any) -> str:
+        """A packaged food that isn't in openNutrition, from its label (2026-12-08: Gabriel's yogurt and
+        granola), through the same POST /api/v1/foods as the app's "new food" form. Only after the
+        person's yes, like everything else that changes their data."""
+        body, problem, other = food_body(rotulo)
+        if not body:
+            return "Nothing created. " + problem
+        found = await _on("GET", "/api/v1/foods", params={"q": body["name"], "pageSize": SEARCH_PAGE})
+        found = found.get("items") or found.get("foods") or [] if isinstance(found, dict) else found
+        same = [f for f in found if (f.get("createdBy") or f.get("source") == "user")
+                and _norm(f.get("name") or "") == _norm(body["name"])]
+        if same:
+            return ("Nothing created: the person already has this food:\n- " + _food_line(same[0])
+                    + "\nLog what they ate with diario(acao='adicionar', itens=[{alimento_id, gramas}]).")
+        answer = _confirmed("alimento", json.dumps(body, sort_keys=True, ensure_ascii=False))
+        if answer in ("again", "not-yes"):
+            return _waiting(answer, "created")
+        n, basis, serving = body["nutrients"], body["basisUnit"], body["servings"][0]
+
+        def facts(scale: float) -> str:
+            return ", ".join(f"{_fmt(round(n[c] * scale, 1))} {label}" for c, label in FOOD_SHOWN if c in n)
+
+        if answer == "new":
+            grams = f"{_fmt(serving['quantity'])} {basis}"
+            column, other = other[0], other[1:]
+            return ("NOT CREATED YET. Show the person this and ask if it matches their label:\n"
+                    f"- Food: {body['name']}" + (f" ({body['brand']})" if body["brand"] else "") + "\n"
+                    f"- The values were {column}; if that is the wrong column, call again with valores_por changed\n"
+                    f"- Per 100 {basis}: {facts(1)}\n"
+                    f"- 1 serving = {serving['label'] if serving['label'] == grams else serving['label'] + ' = ' + grams}: "
+                    f"{facts(serving['quantity'] / 100)}\n"
+                    + ("- Not stored by openNutrition (shown here only): " + "; ".join(other) + "\n" if other else "")
+                    + "Create it only when they say yes in their next message: then call "
+                    "diario(acao='criar_alimento') again with exactly the same rotulo. This logs nothing in the "
+                    "diary: after it is created, log what they ate with diario(acao='adicionar') (its own preview).")
+        saved = await _on("POST", "/api/v1/foods", body=body)
+        made = saved.get("food") if isinstance(saved, dict) and "food" in saved else saved
+        try:
+            back = await _on("GET", f"/api/v1/foods/{made['id']}")
+            back = back.get("food") if isinstance(back, dict) and "food" in back else back
+        except (HealthError, httpx.HTTPError):
+            back = None
+        lines = ["Created food in openNutrition:", f"- {_food_line(back or made)}"]
+        got = (back or {}).get("nutrients") or {}
+        off = [c for c, v in n.items() if not isinstance(got.get(c), (int, float)) or abs(got[c] - v) > max(0.05, v * 0.01)]
+        if back is None:
+            lines.append("CHECK FAILED: couldn't read it back from openNutrition; tell the person to look in the app.")
+        elif off:
+            lines.append("CHECK FAILED, tell the person: openNutrition didn't keep " + ", ".join(off)
+                         + " as on the label.")
+        else:
+            lines.append(f"Checked: read it back and openNutrition keeps {_fmt(round(got['energy'], 1))} kcal per "
+                         f"100 {basis} and the {len(n)} value(s) of the label.")
+        lines.append(f"Now log what they ate: diario(acao='adicionar', itens=[{{alimento_id: '{str(made['id'])[:8]}', "
+                     f"gramas}}], refeicao=..., data=...); 1 serving ({serving['label']}) = "
+                     f"{_fmt(serving['quantity'])} {basis}. It shows its own preview.")
         return "\n".join(lines)
 
 
