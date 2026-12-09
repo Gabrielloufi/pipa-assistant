@@ -217,9 +217,16 @@ The `pipa_saude` plugin gives PiPA three tools. Each part loads only when it is 
     holds the headers DATA, PESO, GORDURA, IMC, MÚSCULO, TMB, GORDURA VISCERAL, IDADE CORPORAL,
     EQUIPAMENTO (in any order; others are left alone). Needs `pipa-google-auth --sheets`.
   - openGym: `PIPA_OPENGYM_URL` (e.g. `http://127.0.0.1:8180`) and a token from openGym's
-    Settings > Integrations > API tokens with Body weight at Change directly, in
-    `~/.config/pipa/opengym.token` (or `PIPA_OPENGYM_TOKEN_FILE`). openNutrition imports
-    weigh-ins from openGym when the two are linked.
+    Settings > Integrations > API tokens with Body weight at Change directly, as
+    `PIPA_OPENGYM_TOKEN` in `secrets.env` (or in `~/.config/pipa/opengym.token`,
+    `PIPA_OPENGYM_TOKEN_FILE`). openNutrition imports weigh-ins from openGym when the two are
+    linked.
+- **Workouts** (openGym's own MCP server, not a plugin): with `PIPA_OPENGYM_URL` and
+  `PIPA_OPENGYM_TOKEN` in `secrets.env`, `install.sh` adds openGym's MCP to nanobot. Turn it on
+  in openGym first (`COMPOSE_PROFILES=mcp` and `MCP=on` in its `.env`) and give the token
+  Workouts and Plans & routines at Change directly. PiPA gets 8 of its 16 tools (see
+  `OPENGYM_TOOLS` in `configure.py`): read routines, the week's plan and past sessions, find an
+  exercise, change a routine, log a session. All 16 would add ~9.3k tokens to every request.
 - **`refeicao_foto`**: sends a meal photo to openNutrition's own photo analysis, which names
   the foods, estimates grams and matches them to its catalogue. It saves nothing.
 - **`diario`**: openNutrition's food diary: search the catalogue, add foods to a meal (the

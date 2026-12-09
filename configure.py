@@ -73,6 +73,24 @@ HOME_ASSISTANT = {"tools": {"mcpServers": {"homeassistant": {
 }}}}
 
 
+# openGym's MCP (its optional mcp container, docs/MCP_REMOTE.md there), with the same ogt_ token
+# pipa_saude uses; the token needs Workouts and Plans & routines at Change directly. Only the tools
+# for reading routines, the week and past sessions, finding an exercise, changing a routine and
+# logging a session: all 16 are ~9.3k tokens of definitions, these 8 are ~5.6k
+OPENGYM_TOOLS = ["list_routines", "get_routine", "get_week_plan", "list_workouts", "get_workout",
+                 "search_exercises", "update_routine", "log_workout"]
+
+
+def opengym(url):
+    return {"tools": {"mcpServers": {"opengym": {
+        "type": "streamableHttp",
+        "url": url.rstrip("/") + "/mcp",
+        "headers": {"Authorization": "Bearer ${PIPA_OPENGYM_TOKEN}"},
+        "toolTimeout": 60,
+        "enabledTools": OPENGYM_TOOLS,
+    }}}}
+
+
 def telegram(allow_from):
     return {"channels": {"telegram": {
         "enabled": True,
@@ -109,6 +127,16 @@ if os.environ.get("HA_TOKEN"):
     merge(config, HOME_ASSISTANT)
 else:
     config.get("tools", {}).get("mcpServers", {}).pop("homeassistant", None)
+opengym_url = os.environ.get("PIPA_OPENGYM_URL", "")
+if opengym_url and os.environ.get("PIPA_OPENGYM_TOKEN"):
+    merge(config, opengym(opengym_url))
+    # nanobot blocks private addresses for MCP: openGym's too
+    whitelist = config["tools"].setdefault("ssrfWhitelist", [])
+    opengym_ip = f"{socket.gethostbyname(urlparse(opengym_url).hostname)}/32"
+    if opengym_ip not in whitelist:
+        whitelist.append(opengym_ip)
+else:
+    config.get("tools", {}).get("mcpServers", {}).pop("opengym", None)
 if os.environ.get("PIPA_PROFILE"):
     merge(config, {
         "agents": {"defaults": {"workspace": os.environ["PIPA_WORKSPACE"]}},
@@ -127,4 +155,5 @@ if not backup.exists():
 config_path.write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n")
 print("nanobot config:", "Home Assistant" if os.environ.get("HA_TOKEN") else "no Home Assistant yet",
       "|", "Telegram" if os.environ.get("TELEGRAM_TOKEN") else "no Telegram yet",
-      "|", "voice notes via pipa-stt" if os.environ.get("PIPA_STT") else "no voice notes")
+      "|", "voice notes via pipa-stt" if os.environ.get("PIPA_STT") else "no voice notes",
+      "|", "openGym workouts" if "opengym" in config.get("tools", {}).get("mcpServers", {}) else "no openGym workouts")
