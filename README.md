@@ -257,9 +257,19 @@ The `pipa_saude` plugin gives PiPA three tools. Each part loads only when it is 
   - Saves, removals and new supplements or foods are shown first and done only in a later
     message, when that message is a yes ("sim", "pode", "isso", 👍, without "mas", "troca",
     "inclui"...): the same change sent again after a correction stays waiting. The preview also lists what is already in that meal and that day,
-    and marks the same food or supplement logged earlier that day. After saving or removing,
-    the tool reads the day again and says whether each item is there (or gone) as asked, or
-    "CHECK FAILED" with what is wrong.
+    and marks the same food or supplement logged earlier that day, and items with the same first
+    word in their name, foods and supplements alike (a whey logged as a supplement in the
+    morning, a whey food in the afternoon). After saving or removing, the tool reads the day
+    again and says whether each item is there (or gone) as asked, or "CHECK FAILED" with what
+    is wrong.
+  - `adicionar` takes the time it was eaten or taken (`hora`: "15:30", "15h"), only when the
+    person says it; "agora" is refused, since the model sent it for doses taken hours earlier.
+    openNutrition keeps no time for a diary entry, so it goes at the start of the entry's note
+    ("às 15:30"); a supplement dose gets it as its `takenAt` and in its notes. `ver`, the preview and
+    the check show it. The same food in the same meal at another time is another serving and is
+    saved without asking twice; at the same time, it is a repeat and is not saved again. Without
+    a time, a twin saved in the last 20 minutes counts as a repeat, as before (`repetir=true`
+    saves it anyway).
   - `PIPA_OPENNUTRITION_URL` (e.g. `http://127.0.0.1:8320`) and a session made with
     `pipa-opennutrition-login CODE`, the code from openNutrition's "sign in on another device".
     openNutrition's API tokens only read, so this is a full session of your account.
@@ -402,7 +412,16 @@ conversation, with the exact arguments that carry it out). When the person's nex
 plain yes ("sim", "pode", "isso"; not "sim, mas troca..."), `pipa-llm-log` appends that preview
 and its arguments to the message and asks the model for a tool call (`tool_choice: required`),
 so it can't answer "salvei" without saving, even when nanobot compacted the conversation and the
-model no longer sees the preview. Any other answer drops the file; it expires after 30 minutes.
+model no longer sees the preview. Any other answer sets the file aside, and the model is told
+the preview wasn't saved; when its answer only shows that same preview again (every item with
+its amount, no list line of its own) and asks, the file comes back, so a yes after a question
+("é outra porção, não a de manhã") still saves. It expires after 30 minutes.
+
+When a turn's final answer asks about a diary preview without its amounts, or without what the
+preview marks (already on that day, a similar item, a repeat), `pipa-llm-log` adds the tool's
+preview lines to the end of the answer, in Portuguese, so the person sees what they are saying
+yes to. A list to confirm that the model wrote itself, with no tool preview in the turn, is asked
+again with a tool call required.
 
 ## Tool schemas from Home Assistant
 

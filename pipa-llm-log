@@ -143,6 +143,16 @@ ASKS = re.compile(r"\?|\b(preciso que voce|me (diga|conte|mande|envie|confirme|p
 # when the person's message wasn't a yes to the waiting preview
 PREVIEW_LIKE = re.compile(r"\b(previa|kcal)\b")
 NOT_A_YES_NOTE = "the message above is not a yes to it"
+# A diario preview's lines: "- [985fdfc8] Whey Protein 80%, 30 g: 124 kcal..." (a food to save),
+# "- [063e8c4d] Whey Growth: 1 serving(s)" (a dose), "  - [40043fc7] Leite desnatado 200 g, 68 kcal"
+# (already in the diary); and a list line of an answer that has a number in it
+PREVIEW_ITEM = re.compile(r"^- \[[0-9a-f]{8}\] (.+?)(?:, (\d+(?:\.\d+)?) (?:g|ml):|: (\d+(?:\.\d+)?) serving)", re.M)
+PREVIEW_ANY = re.compile(r"^\s*- \[[0-9a-f]{8}\] (?:supplement )?(.+?)(?=,|:| \d|$)", re.M)
+# ...a food's amount on one of its lines, and a question about saving it ("Quer salvar esse registro?")
+FOOD_AMOUNT = re.compile(r"\d\s*(g|gramas?|ml)\b")
+SAVE_ASK = re.compile(r"\b(salv|registr|adicion|lanc|anot|cri)\w*")
+SIMILAR_NAME = re.compile(r"(?:a similar item is on this day: |\), )([^(;\n]+?) \(")
+LIST_LINE = re.compile(r"^\s*(?:[-*\u2022]|\d+[.)])\s+(.*\d.*)$", re.M)
 CHECK_NOTE = {
     "disse que salvou": (
         "[PiPA check, not written by the person] Your answer above says something was saved, registered, "
@@ -156,9 +166,9 @@ CHECK_NOTE = {
         "something, but no tool was called in this turn, so that did not happen. Call the tool now."),
     "previa sem ferramenta": (
         "[PiPA check, not written by the person] Your answer above shows a list to confirm that you wrote "
-        "yourself: no tool made it in this turn. A yes to it would not save or create what it shows, only the "
-        "tool's last preview. Call the tool now with what the person asked to change; its preview is the one "
-        "they must see."),
+        "yourself: no tool made it in this turn. A yes to it would not save or create what it shows. Call "
+        "the tool now with what the person asked for, or with the change they asked (search first for a food "
+        "you have no id for); its preview is the one they must see."),
     "prometeu sem fazer": (
         "[PiPA check, not written by the person] Your answer above says you will do something now (search, "
         "save, check...), but it ended without calling any tool, so nothing would happen and the person "
@@ -310,11 +320,15 @@ def is_yes(text):
     return bool(YES.match(plain)) and not NOT_YES.search(plain)
 
 
+def pending_path(session):
+    return PENDING / (hashlib.sha1(session.encode()).hexdigest()[:16] + ".json")
+
+
 def pending_for(session):
     """(file, preview waiting for this conversation's answer), or None."""
     if not session:
         return None
-    path = PENDING / (hashlib.sha1(session.encode()).hexdigest()[:16] + ".json")
+    path = pending_path(session)
     try:
         data = json.loads(path.read_text())
     except (OSError, ValueError):
@@ -342,8 +356,12 @@ def nudge(body, request):
     if not is_yes(request["user"]):
         # a change or another subject: no longer waiting, but the model must know it wasn't saved
         # (2026-12-08: "é beef, não pork" got a list typed by the model instead of a new preview, then
-        # "Salvando..." after the yes; a new request got "o leite e o whey que já registrei")
-        path.unlink(missing_ok=True)
+        # "Salvando..." after the yes; a new request got "o leite e o whey que já registrei"). Set
+        # aside, not removed: keep_restated() puts it back when the answer shows it again unchanged
+        try:
+            path.replace(path.with_suffix(".mudou"))
+        except OSError:
+            path.unlink(missing_ok=True)
         append_note(messages, (
             "[PiPA check, not written by the person] Your last answer showed a preview that is NOT saved: "
             "the message above is not a yes to it:\n" + str(data.get("preview") or "")[:1500] + "\n"
@@ -409,12 +427,141 @@ def tool_in_turn(messages):
     return False
 
 
+def _name_words(text):
+    return [w for w in re.findall(r"[a-z0-9%]+", plain(text)) if len(w) >= 3 or w.endswith("%")]
+
+
+def _names(line, name):
+    """Whether a line of the answer names this item: two thirds of its words are there."""
+    want = _name_words(name)
+    return bool(want) and 3 * sum(w in line for w in want) >= 2 * len(want)
+
+
+def restates_preview(last_user, text):
+    """Whether an answer (plain text) only shows again the preview nudge() quoted in the person's
+    message, unchanged: every item to save on a list line of its own with its amount, and no list
+    line with a number that isn't one of the preview's items. 2026-12-08: told that a second whey
+    was really another serving, the model showed the same preview again and asked; the check took it
+    for a list it made up, and the call it forced ended in "diga sim" (PIPA-50)."""
+    start = last_user.find(NOT_A_YES_NOTE)
+    if start < 0:
+        return False
+    preview = last_user[start:].split("\nIf the message changes that list")[0]
+    items = [(m[1], m[2] or m[3], bool(m[3])) for m in PREVIEW_ITEM.finditer(preview)]
+    known = [m[1] for m in PREVIEW_ANY.finditer(preview)] + SIMILAR_NAME.findall(preview)
+    if not items:
+        return False
+    lines = [re.sub(r"(\d),(\d)", r"\1.\2", l) for l in LIST_LINE.findall(text)]
+    lines = [l for l in lines if not re.match(r"[*_ ]*total", l)]
+    for name, amount, servings in items:
+        amount = re.escape(amount.rstrip("0").rstrip(".") if "." in amount else amount)
+        unit = r"\s*[a-z]" if servings else r"\s*(g|gr|gramas?|ml)\b"
+        said = re.compile(rf"(?<![\d.]){amount}(\.0+)?{unit}")
+        if not any(_names(l, name) and said.search(l) for l in lines):
+            return False
+        # one line per item: two whey lines for the preview's one would be confirmed as one
+        if sum(_names(l, name) for l in lines) > sum(_names(plain(k), name) for k in known):
+            return False
+    return all(any(_names(l, n) for n in known) for l in lines)
+
+
+# What the person should notice in a preview: already there, similar, a repeat
+MARK_SAID = re.compile(r"\b(ja|tambem|outra|outro|mais cedo|repet\w*|parecid\w*|semelhante|duplic\w*)\b")
+PREVIEW_PT = [
+    (re.compile(r"^- \[[0-9a-f]{8}\] (?:supplement )?"), "- "),
+    (re.compile(r" <- ALREADY IN THIS MEAL \(saved in the last minutes\): will NOT be saved again"),
+     " ← JÁ NESTA REFEIÇÃO (salvo há poucos minutos): não será salvo de novo"),
+    (re.compile(r" <- ALREADY IN THIS MEAL \(at (\d\d:\d\d)\): will NOT be saved again"),
+     r" ← JÁ NESTA REFEIÇÃO (às \1): não será salvo de novo"),
+    (re.compile(r" <- already in this meal: will be saved once more, as they said they had another"),
+     " ← já nesta refeição: será salvo mais uma vez"),
+    (re.compile(r" <- also on this day already: "), " ← já no dia: "),
+    (re.compile(r"(?: <-|;) a similar item is on this day: "), " ← parecido no dia: "),
+    (re.compile(r"\b(?:breakfast|lunch|dinner|snacks|drinks) \(([^)]+)\)"), r"\1"),
+    (re.compile(r"\(supplement, "), "(suplemento, "),
+    (re.compile(r"serving\(s\)"), "porção(ões)"),
+    (re.compile(r" at (\d\d:\d\d)"), r" às \1"),
+    (re.compile(r" g protein\b"), " g proteína"),
+    (re.compile(r" g carbs\b"), " g carboidratos"),
+    (re.compile(r" g fat\b"), " g gordura"),
+]
+
+
+def preview_in_turn(messages):
+    """The last diario 'adicionar' preview a tool gave since the person's last message, or ''."""
+    for message in reversed(messages):
+        if message.get("role") == "user":
+            return ""
+        content = text_of(message.get("content")) if message.get("role") == "tool" else ""
+        if content.startswith("NOT SAVED YET"):
+            return content
+    return ""
+
+
+def with_preview(messages, result):
+    """The answer with the tool's preview added at the end, in Portuguese, when the answer asks
+    about saving without showing it: each item with its amount, and what the preview marks
+    (already on that day, similar, a repeat). 2026-12-08 (PIPA-50 test): the preview said a 60 g
+    whey was already in the snacks and a whey supplement dose that day, and PiPA only asked "Quer
+    salvar o registro de 30g de whey às 16h?". None when nothing is missing."""
+    preview = preview_in_turn(messages)
+    text = plain(result.get("content"))
+    if not preview or result.get("tool_calls") or not text.strip():
+        return None
+    items = [l for l in preview.splitlines() if l.startswith("- [")]
+    shown = True
+    # by amount only: the model translates names ("Potatoes, mashed" is "purê de batata")
+    for m in PREVIEW_ITEM.finditer(preview):
+        amount = re.escape(m[2] or m[3])
+        if not re.search(rf"(?<![\d.,]){amount}\s*[a-z]", text):
+            shown = False
+    if any(" <- " in l for l in items) and not MARK_SAID.search(text):
+        shown = False
+    if shown or not items:
+        return None
+    head = re.search(r"\(([^()]*(?:\([^()]*\))?[^()]*)\)", preview.splitlines()[0])
+    where = head[1] if head else ""
+    for pattern, repl in PREVIEW_PT[-7:]:
+        where = pattern.sub(repl, where)
+    where = re.sub(r",? as the dish '([^']*)'", r", como o prato '\1'", where)
+    lines = []
+    for line in items:
+        for pattern, repl in PREVIEW_PT:
+            line = pattern.sub(repl, line)
+        lines.append(line)
+    return (f"{(result.get('content') or '').strip()}\n\nPrévia da ferramenta (ainda não salvo"
+            + (f"; {where}" if where else "") + "):\n" + "\n".join(lines))
+
+
+def keep_restated(request, messages, result):
+    """After a message that wasn't a yes, nudge() set the waiting preview aside. When the answer only
+    shows that same preview again and asks, it is waiting again: the person's next yes confirms it as
+    a yes to any preview does."""
+    if request.get("nudge") != "pendente-mudou" or result.get("tool_calls") or tool_in_turn(messages):
+        return False
+    last_user = next((text_of(m.get("content")) for m in reversed(messages) if m.get("role") == "user"), "")
+    if not restates_preview(last_user, plain(result.get("content"))):
+        return False
+    path = pending_path(request["session"])
+    aside = path.with_suffix(".mudou")
+    try:
+        if path.exists():
+            return False
+        data = json.loads(aside.read_text())
+        data["answer"] = None
+        path.write_text(json.dumps(data, ensure_ascii=False))
+        aside.unlink(missing_ok=True)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def reply_problem(messages, result, tools):
     """Why this final answer can't go to the person as it is, or None: it says the diary changed
     when no tool changed it in this turn (2026-12-08: "O almoço de hoje foi salvo" with no call at
     all, after a compaction), it says it searched when no tool ran ("consegui encontrar o Milka"),
-    it answers a change to a preview with a list it wrote itself, or it announces work ("Vou buscar
-    no catálogo...") and stops without asking anything."""
+    it shows a list to confirm that it wrote itself (after a change to a preview, or with none
+    waiting), or it announces work ("Vou buscar no catálogo...") and stops without asking anything."""
     if result.get("tool_calls"):
         return None
     text = plain(result.get("content"))
@@ -430,7 +577,16 @@ def reply_problem(messages, result, tools):
     # to that would have confirmed the tool's old preview, without the brand
     last_user = next((text_of(m.get("content")) for m in reversed(messages) if m.get("role") == "user"), "")
     if (NOT_A_YES_NOTE in last_user and not tool_in_turn(messages) and PREVIEW_LIKE.search(text)
-            and ASKS.search(text)):
+            and ASKS.search(text) and not restates_preview(last_user, text)):
+        return "previa sem ferramenta"
+    # With no preview waiting, any list of foods to confirm is the model's own (2026-12-08, PIPA-50
+    # test: asked for 30 g of whey at 16h, it wrote "Prévia de registro: ... Quer salvar?" without
+    # calling diario). Not a scale's reading to confirm ("RM 2254 kcal... Registro na planilha?")
+    lines = LIST_LINE.findall(text)
+    if ("diario" in tools and NOT_A_YES_NOTE not in last_user and not tool_in_turn(messages)
+            and (re.search(r"\bprevia\b", text) and lines
+                 or "kcal" in text and any(FOOD_AMOUNT.search(l) for l in lines))
+            and ASKS.search(text) and SAVE_ASK.search(" ".join(s for s in sentences(text) if ASKS.search(s)))):
         return "previa sem ferramenta"
     if not ASKS.search(text) and any(PROMISE.search(s) for s in said):
         return "prometeu sem fazer"
@@ -824,6 +980,13 @@ class Proxy(BaseHTTPRequestHandler):
             return
         problem = reply_problem(body.get("messages") or [], result, request["tools"]) if first[0] == 200 else None
         if not problem:
+            if first[0] == 200 and keep_restated(request, body.get("messages") or [], result):
+                request["nudge"] = "pendente-mantido"
+            added = with_preview(body.get("messages") or [], result) if first[0] == 200 else None
+            if added:
+                send_text(added)
+                log(status=200, **{**result, "content": added}, preview_added=True)
+                return
             send(first)
             log(status=first[0], **result)
             return
