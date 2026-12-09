@@ -250,8 +250,13 @@ The `pipa_saude` plugin gives PiPA three tools. Each part loads only when it is 
     totals; other rows (amino acids, extracts) are kept on the supplement without counting.
     `buscar` also tries each word of the name, puts the person's own supplements first, and
     says to create the missing one from its label rather than log another in its place.
-  - Saves, removals and new supplements are shown first and done only in a later message,
-    after the person's yes. The preview also lists what is already in that meal and that day,
+  - A packaged food that is neither in the catalogue nor in Open Food Facts (a yogurt, a granola)
+    is created the same way (`criar_alimento`): the label's rows, its serving, and which column
+    they were copied from (`valores_por`: the 100 g one, or the serving's). openNutrition keeps
+    energy, macros, fibre and sodium per 100 g; the preview also shows the rows it doesn't keep.
+  - Saves, removals and new supplements or foods are shown first and done only in a later
+    message, when that message is a yes ("sim", "pode", "isso", 👍, without "mas", "troca",
+    "inclui"...): the same change sent again after a correction stays waiting. The preview also lists what is already in that meal and that day,
     and marks the same food or supplement logged earlier that day. After saving or removing,
     the tool reads the day again and says whether each item is there (or gone) as asked, or
     "CHECK FAILED" with what is wrong.
