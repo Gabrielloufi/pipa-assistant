@@ -616,7 +616,20 @@ def _food_line(f: dict) -> str:
     label = " [product label, Open Food Facts]" if f.get("source") == "off" else ""
     if f.get("id"):
         _FOODS[str(f["id"])] = f
-    return f"[{_short(f.get('id'))}] {name}{brand}{energy}{raw}{label}"
+    return f"[{_short(f.get('id'))}] {name}{brand}{energy}{_unit_kcal(f, kcal)}{raw}{label}"
+
+
+def _unit_kcal(f: dict, kcal: float | None) -> str:
+    """The catalogue's usual portion with its kcal, computed here: asked "how many calories in a
+    pão francês", the model multiplied the kcal per 100 g by a weight it guessed (2026-12-08)."""
+    # FNDDS portions come labelled with codes ("62014"): only a label in words says what the portion is
+    servings = [s for s in f.get("servings") or [] if isinstance(s, dict) and s.get("unit") == "g"
+                and _num(s.get("quantity")) > 0 and re.search(r"[a-zA-Z]", str(s.get("label") or ""))]
+    if kcal is None or (f.get("basisUnit") or "g") != "g" or not servings:
+        return ""
+    s = next((s for s in servings if s.get("id") == f.get("defaultServingId")), servings[0])
+    grams = _num(s["quantity"])
+    return f"; {s['label']} = {_fmt(round(grams))} g, {round(kcal * grams / 100)} kcal"
 
 
 def _recipe_weight(r: dict) -> float:
@@ -667,8 +680,49 @@ STOPWORDS = {"a", "ao", "as", "com", "da", "das", "de", "do", "dos", "e", "em", 
 # Records that openNutrition marks as wrong (an Open Food Facts label with 5600 kcal/100 g)
 OFF_BAD_FLAGS = {"implausible", "energy_inconsistent"}
 OFF_TRIES = 3
-# What 'buscar' was asked lately, with the first names it found: ajuda_claude's text mode needs two
-_SEARCHES: list[tuple[float, str, list[str]]] = []
+# What 'buscar' was asked lately, in which conversation, with the first names it found: ajuda_claude's
+# text mode needs two in the same conversation (2026-12-08: searches from other chats let it ask
+# Claude about "pão francês" without searching)
+_SEARCHES: list[tuple[float, str, str, list[str]]] = []
+# Saves and removals shown to the person and waiting for their answer, by conversation
+_PENDING: dict[str, dict] = {}
+CONFIRM_WINDOW_S = 30 * 60
+
+
+def _turn() -> tuple[str, str]:
+    """(conversation, message) being handled, from nanobot's request context; ("", "") outside it."""
+    try:
+        from nanobot.agent.tools.context import current_request_context
+        ctx = current_request_context()
+    except Exception:
+        ctx = None
+    if ctx is None:
+        return "", ""
+    return (str(ctx.session_key or f"{ctx.channel}:{ctx.chat_id}"),
+            str(ctx.turn_id or ctx.message_id or ctx.original_user_text or ""))
+
+
+def _confirmed(what: str, key: str) -> str:
+    """'yes' when this exact change was shown in an earlier message of this conversation, so the
+    person has answered since; 'again' when it was shown in this same message (they haven't
+    answered yet); 'new' otherwise, and it is kept as the one waiting.
+
+    2026-12-08: the 9B model saved 16 g of a strawberry Milka (the first search result) and a
+    banana without asking, though SOUL.md says to save only after a yes. The rule is kept here."""
+    session, turn = _turn()
+    slot = f"{what}:{session}"
+    waiting = _PENDING.get(slot)
+    if waiting and waiting["key"] == key and time.time() - waiting["at"] <= CONFIRM_WINDOW_S:
+        if turn and waiting["turn"] != turn:
+            del _PENDING[slot]
+            return "yes"
+        return "again"
+    _PENDING[slot] = {"key": key, "turn": turn, "at": time.time()}
+    return "new"
+
+
+NOT_ANSWERED = ("Still NOT saved: the person hasn't answered since you showed them this. Stop calling tools, "
+                "show them the list and wait for their reply.")
 
 
 def _words(text: Any) -> list[str]:
@@ -1201,10 +1255,12 @@ class DiaryTool(_HealthTool):
                 "acao='adicionar' saves, all in one call: itens with alimento_id (the 8-character id in brackets, from "
                 "a search or from refeicao_foto) and gramas, or porcoes for a supplement or a saved dish; analise_id "
                 "when they come from refeicao_foto; prato (a name) to save the foods as one dish, marked as an "
-                "estimate, that 'buscar' finds next time. If it answers that nothing was saved, fix the item it names "
-                "and send the list again; if it says some were saved, never send those again. acao='ver' shows a "
-                "day's entries and supplements with their ids. acao='apagar' removes them by id. Save or remove only "
-                "after the person agrees to exactly that.")
+                "estimate, that 'buscar' finds next time. The first 'adicionar' only shows what would be saved, with "
+                "the app's kcal: show it to the person and wait; it saves when called again with the same list after "
+                "their yes, in their next message. If it answers that nothing was saved, fix the item it names and "
+                "send the list again; if it says some were saved, never send those again. acao='ver' shows a day's "
+                "entries and supplements with their ids. acao='apagar' removes them by id, also only after the "
+                "person's yes to exactly that.")
 
     @property
     def parameters(self) -> dict[str, Any]:
@@ -1217,7 +1273,9 @@ class DiaryTool(_HealthTool):
                          "tarde, pré/pós-treino), bebidas (drinks). Not needed when only supplements are added"},
             "itens": {"type": "array", "description": "for 'calcular' and 'adicionar'", "items": {"type": "object", "properties": {
                 "alimento_id": {"type": "string"}, "gramas": {"type": "number"},
-                "porcoes": {"type": "number", "description": "for a supplement or a saved dish: servings, instead of gramas"}},
+                "porcoes": {"type": "number", "description": "for a supplement or a saved dish: servings, instead of gramas"},
+                "repetir": {"type": "boolean", "description": "for 'adicionar': true only when the preview said this "
+                            "item is already in the meal and the person said they really had another one"}},
                 "required": ["alimento_id"]}},
             "analise_id": {"type": "string", "description": "for 'adicionar', when the foods come from refeicao_foto"},
             "prato": {"type": "string", "description": "for 'adicionar': save the foods as one dish with this name "
@@ -1260,7 +1318,7 @@ class DiaryTool(_HealthTool):
         labels, problem = [], ""
         if not every and not dishes and not any(_match(termo, s)[0] for s in supps):
             labels, problem = await search_off(termo)
-        _SEARCHES.append((time.time(), termo, [str(f.get("name")) for f in (labels or foods)[:3]]))
+        _SEARCHES.append((time.time(), _turn()[0], termo, [str(f.get("name")) for f in (labels or foods)[:3]]))
         del _SEARCHES[:-20]
         lines = []
         if dishes:
@@ -1283,6 +1341,10 @@ class DiaryTool(_HealthTool):
                          "fewer words. If you'd use something similar, tell the person which and wait for their yes."
                          + (" After two searches, ajuda_claude with produto can find the right terms."
                             if claude_ready() else ""))
+        if foods or labels or dishes:
+            # 2026-12-08: asked about one pão francês, the model multiplied 272 kcal/100 g by a weight
+            lines.append("These are per 100 g. For the kcal of an amount (one unit, a portion), call "
+                         "diario(acao='calcular') with the grams and repeat its numbers; never multiply yourself.")
         return "\n".join(lines)
 
     @staticmethod
@@ -1358,12 +1420,65 @@ class DiaryTool(_HealthTool):
         if unknown:
             return (f"Nothing removed: {', '.join(unknown)} isn't an id from diario(acao='ver'). "
                     "Look at the day again and use the ids in brackets.")
+        answer = _confirmed("apagar", json.dumps(sorted(set(full))))
+        if answer == "again":
+            return NOT_ANSWERED.replace("saved", "removed")
+        if answer == "new":
+            return ("NOT REMOVED YET. Ask the person if they want exactly these removed:\n"
+                    + "\n".join(f"- {_ENTRY_TEXT.get(ref, ref[:8])}" for ref in dict.fromkeys(full))
+                    + "\nRemove only when they say yes in their next message: then call diario(acao='apagar') "
+                    "again with the same ids.")
         removed = []
         for ref in dict.fromkeys(full):
             path = "/api/v1/intakes/" if _KIND.get(ref) == "intake" else "/api/v1/diary/entries/"
             await _on("DELETE", path + ref)
             removed.append(_ENTRY_TEXT.get(ref, ref[:8]))
         return "Removed from the diary:\n" + "\n".join(f"- {r}" for r in removed)
+
+    @staticmethod
+    async def preview(day: date, slot: str | None, foods: list[dict], doses: list[dict], prato: str,
+                      skip: set[int] = frozenset(), again: set[int] = frozenset()) -> str:
+        """What 'adicionar' would save, with the app's numbers, for the person to agree to. skip and
+        again are the item numbers (from 0, foods then doses; with prato, 0 is the whole dish)
+        already in that meal from the last minutes: skipped, or saved once more because the
+        person said they had another."""
+        where = f"{day.isoformat()}" + (f", {meal_label(slot)}" if slot else "")
+        lines = [f"NOT SAVED YET. Show the person exactly this and ask if it is right ({where}"
+                 + (f", as the dish '{prato}'" if prato else "") + "):"]
+
+        def mark(n: int) -> str:
+            if n in skip:
+                return " <- ALREADY IN THIS MEAL (saved in the last minutes): will NOT be saved again"
+            if n in again:
+                return " <- already in this meal: will be saved once more, as they said they had another"
+            return ""
+
+        if foods:
+            shown = await DiaryTool.estimate([{"alimento_id": f.get("foodId") or f.get("recipeId"),
+                                               "gramas": f["amount"]} for f in foods])
+            left = list(enumerate(foods))
+            for l in shown.splitlines()[1:]:
+                if l.startswith("The grams are the guess"):
+                    continue
+                hit = next((i for i in left if l.startswith(f"- [{_short(i[1].get('foodId') or i[1].get('recipeId'))}]")),
+                           None)
+                if hit and not prato:
+                    left.remove(hit)
+                    l += mark(hit[0])
+                lines.append(l)
+            if prato and mark(0):
+                lines.append(f"The dish '{prato}' with this weight{mark(0)}")
+        for n, d in enumerate(doses, len(foods)):
+            s = _SUPP.get(d["supplementId"]) or {}
+            lines.append(f"- [{d['supplementId'][:8]}] {s.get('name')}: {_fmt(d['servings'])} serving(s)" + mark(n))
+        if skip:
+            lines.append("Tell them which items are already in this meal and won't be saved twice. If they really had "
+                         "another one, call adicionar with repetir=true on that item: that shows a new preview.")
+        lines.append("Save only when they say yes in their next message: then call diario(acao='adicionar') again "
+                     "with exactly the same data, refeicao, itens" + (" and prato" if prato else "") + ". If they "
+                     "change anything, call it with the new list: that shows a new preview. Until the tool "
+                     "answers 'Saved to', nothing is in the diary: never say it is saved.")
+        return "\n".join(lines)
 
     @staticmethod
     async def save_dish(name: str, foods: list[dict]) -> dict:
@@ -1390,8 +1505,10 @@ class DiaryTool(_HealthTool):
             return "Give itens: [{alimento_id, gramas}, ...]."
         # Check the whole list before saving any of it
         foods, doses, bad = [], [], []
+        food_again, dose_again = [], []      # repetir, per food and per dose
         for n, it in enumerate(itens, 1):
             it = it if isinstance(it, dict) else {"alimento_id": it}
+            again = it.get("repetir") is True or str(it.get("repetir")).lower() == "true"
             ref = _resolve(it.get("alimento_id"))
             if ref and _KIND.get(ref) == "supplement":
                 s = _SUPP[ref]
@@ -1403,6 +1520,7 @@ class DiaryTool(_HealthTool):
                                f"{_serving(s)})")
                     continue
                 doses.append({"supplementId": ref, "servings": round(servings, 3)})
+                dose_again.append(again)
                 continue
             if ref and _KIND.get(ref) == "recipe":
                 r = _RECIPES[ref]
@@ -1412,17 +1530,26 @@ class DiaryTool(_HealthTool):
                                if prato else "give gramas, or porcoes of the whole dish") + ")")
                     continue
                 foods.append({"recipeId": ref, "amount": round(grams, 1), "unit": "g"})
+                food_again.append(again)
                 continue
             grams = _num(it.get("gramas"))
             if not ref or grams <= 0:
                 bad.append(f"item {n} ({it.get('alimento_id')})")
                 continue
             foods.append({"foodId": ref, "amount": round(grams, 1), "unit": "g"})
+            food_again.append(again)
         if bad:
             return ("Nothing saved. Not an id from a search or from refeicao_foto, or no amount: "
-                    + "; ".join(bad) + ". Use the 8-character ids in brackets and send the whole list again.")
+                    + "; ".join(bad) + ". Use the 8-character ids in brackets and send the whole list again. "
+                    "An id from an earlier conversation may be forgotten (PiPA restarted): search it again "
+                    "with diario(acao='buscar') to get a valid one.")
         if prato and not foods:
             return "Nothing saved: prato needs the dish's foods in itens, with gramas."
+        # 2026-12-08: the model passed prato='almoço' for 16 g of chocolate, which would have saved
+        # a dish called "almoço"
+        if prato and (len(foods) < 2 or meal_id(prato, await meal_slots())):
+            return ("Nothing saved: prato is the name of a dish made of several foods (a restaurant meal, a "
+                    "recipe), not of a meal or a single food. Leave prato out and send the same itens again.")
         slot = None
         if foods:
             slots = await meal_slots()
@@ -1434,20 +1561,38 @@ class DiaryTool(_HealthTool):
         if analise_id and not analysis:
             return f"Nothing saved: {analise_id} isn't an analysis id from refeicao_foto."
 
+        key = json.dumps({"day": day.isoformat(), "slot": slot, "prato": _norm(prato), "analysis": analysis,
+                          "foods": sorted((f.get("foodId") or f.get("recipeId"), f["amount"], a)
+                                          for f, a in zip(foods, food_again)),
+                          "doses": sorted((d["supplementId"], d["servings"], a) for d, a in zip(doses, dose_again))})
+        answer = _confirmed("adicionar", key)
+        if answer == "again":
+            return NOT_ANSWERED
+
+        # Already in this meal from the last minutes: a retry after an error or a timeout must not
+        # save it twice, but a second burger the person really had must go in (2026-12-08, the
+        # rule dropped it silently). The preview says which, and repetir=true saves it once more.
         existing = await _on("GET", f"/api/v1/diary/{day.isoformat()}")
         rows = [e for m in existing.get("meals") or [] for e in m.get("entries") or []]
         rows += (existing.get("drinks") or {}).get("entries") or []
         twins = _recent_twins(rows, slot) if slot else set()
         taken = _recent_doses(existing.get("supplementIntakes") or [])
-        fresh_doses = [d for d in doses if (d["supplementId"], d["servings"]) not in taken]
         if prato:
             weight = round(sum(f["amount"] for f in foods), 1)
-            dup = (f"name:{_norm(prato)}", weight) in twins
-            fresh_foods = [] if dup else foods
+            dup = {0} if (f"name:{_norm(prato)}", weight) in twins else set()
+            wanted = {0} if any(food_again) else set()
         else:
-            fresh_foods = [it for it in foods if (it.get("foodId") or it.get("recipeId"), it["amount"]) not in twins]
-        skipped = (len(foods) - len(fresh_foods) if not prato else (1 if not fresh_foods else 0)) \
-            + len(doses) - len(fresh_doses)
+            dup = {n for n, f in enumerate(foods) if (f.get("foodId") or f.get("recipeId"), f["amount"]) in twins}
+            wanted = {n for n, a in enumerate(food_again) if a}
+        dup |= {n for n, d in enumerate(doses, len(foods)) if (d["supplementId"], d["servings"]) in taken}
+        wanted |= {n for n, a in enumerate(dose_again, len(foods)) if a}
+        if answer == "new":
+            return await DiaryTool.preview(day, slot, foods, doses, prato, skip=dup - wanted, again=dup & wanted)
+
+        drop = dup - wanted
+        fresh_doses = [d for n, d in enumerate(doses, len(foods)) if n not in drop]
+        fresh_foods = ([] if 0 in drop else foods) if prato else [f for n, f in enumerate(foods) if n not in drop]
+        skipped = len(drop)
 
         entries, logged, failed = [], [], None
         if fresh_foods and prato:
@@ -1493,7 +1638,8 @@ class DiaryTool(_HealthTool):
         if not lines:
             lines.append("Nothing new saved.")
         if skipped:
-            lines.append(f"{skipped} item(s) were already saved in the last minutes, so they were not saved again.")
+            lines.append(f"{skipped} item(s) were already saved in the last minutes, so they were not saved again. "
+                         "If the person really had another one, call adicionar with that item and repetir=true.")
         if failed:
             lines.append(f"Stopped at {failed}. The items above ARE saved: never send them again; fix only "
                          "the failed one and the ones after it.")
@@ -1513,7 +1659,8 @@ class ClaudeHelpTool(_HealthTool):
 
     @property
     def description(self) -> str:
-        return ("Asks Claude (Anthropic's model, outside the house) for help identifying food, a few times a day. "
+        return ("Asks Claude (Anthropic's model, outside the house) for help identifying food, a few times a day; "
+                "only food, never other questions, even when the person says 'pergunta pro Claude'. "
                 "A photo (caminho): only after refeicao_foto on it failed, wasn't sure, or the person said it got the "
                 "meal wrong; it answers with the parts, grams and catalogue search terms. A food told in words "
                 "(produto, e.g. 'chocolate ao leite Milka'): only after two diario searches didn't find it; it "
@@ -1543,8 +1690,9 @@ class ClaudeHelpTool(_HealthTool):
             return await self.photo(caminho, motivo, contexto, outras_fotos, pessoa_disse_errado)
         if produto and produto.strip():
             return await self.product(produto.strip(), motivo, contexto)
-        return ("Give caminho (a photo refeicao_foto analysed) or produto (a food told in words that diario "
-                "searches didn't find).")
+        return ("Not sent: ajuda_claude only identifies food: give caminho (a photo refeicao_foto analysed) or "
+                "produto (a food told in words that diario searches didn't find). For anything else, even when the "
+                "person says 'pergunta pro Claude', answer it yourself.")
 
     def _limit_reached(self) -> str:
         limit = int(os.environ.get("PIPA_CLAUDE_MAX_PER_DAY") or 5)
@@ -1571,7 +1719,9 @@ class ClaudeHelpTool(_HealthTool):
             return ("Not sent: run refeicao_foto on this photo first. Claude is only for a meal the local "
                     "analysis couldn't make out.")
         if not seen["struggled"] and not pessoa_disse_errado:
-            return ("Not sent: refeicao_foto identified this meal with confidence. Show the person its list; ask "
+            return ("Not sent: refeicao_foto identified this meal with confidence, and pessoa_disse_errado wasn't "
+                    "true. If the person said the list is wrong, call again with pessoa_disse_errado=true. "
+                    "Otherwise show the person its list; ask "
                     "Claude only if they say it is wrong.")
         if limit := self._limit_reached():
             return limit
@@ -1591,7 +1741,9 @@ class ClaudeHelpTool(_HealthTool):
         return describe_claude(answer, row.get("served_by") or row["model"])
 
     async def product(self, produto: str, motivo: str, contexto: str | None) -> str:
-        tried = [(term, names) for at, term, names in _SEARCHES if time.time() - at <= CLAUDE_WINDOW_S]
+        session = _turn()[0]
+        tried = [(term, names) for at, chat, term, names in _SEARCHES
+                 if chat == session and time.time() - at <= CLAUDE_WINDOW_S]
         if len(tried) < 2:
             return ("Not sent: search with diario(acao='buscar') first, twice with different words (the catalogue's "
                     "English name, the brand and the product). Claude is only for a food those searches can't find.")
