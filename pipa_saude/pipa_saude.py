@@ -6,6 +6,9 @@
                   with catalogue matches; saves nothing
   diario          openNutrition's food diary: search the catalogue, add foods (also the result
                   of refeicao_foto), see a day, remove entries
+  ajuda_claude    only when refeicao_foto couldn't tell what a meal is (or the person said it
+                  got it wrong): asks Claude, through Anthropic's API, for the parts, grams and
+                  catalogue search terms; never calories, which the diary calculates
 
 Each part loads only when it is configured, through the environment (secrets.env):
 
@@ -21,6 +24,11 @@ Each part loads only when it is configured, through the environment (secrets.env
               from a "sign in another device" code. openNutrition's tokens only read, so this is a
               full session: PiPA can add and remove diary entries. The photo analysis needs an AI
               provider set in openNutrition.
+  Claude      ANTHROPIC_API_KEY. The photo leaves the house for Anthropic, so only for a photo
+              refeicao_foto analysed in the last 30 minutes and couldn't make out, at most
+              PIPA_CLAUDE_MAX_PER_DAY calls a day (default 5); model PIPA_CLAUDE_MODEL (default
+              claude-opus-5-5). Every call is logged, without the image, to claude-calls.jsonl in
+              PIPA_STATE_DIR (default ~/.local/state/pipa).
 
 openGym's weigh-ins follow its own format (frontend/src/lib/weigh-ins.js): a day holds its
 readings in `ins`, `w` mirrors the day's first reading, `t` is the latest stamp. A write sends
@@ -28,6 +36,8 @@ back the whole scoped document over the revision it read, as openGym's API asks.
 """
 
 import asyncio
+import base64
+import io
 import json
 import os
 import random
@@ -51,6 +61,41 @@ GOOGLE_ENV = ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REFRESH_TOKEN"
 SHEET_EPOCH = date(1899, 12, 30)
 MAX_PHOTO_BYTES = 20 * 1024 * 1024
 ANALYSIS_WAIT_S = 150
+
+# Claude, only as the fallback for a meal the local model can't make out (Gabriel, 2026-12-07)
+CLAUDE_MODEL = "claude-opus-5-5"
+CLAUDE_PRICES = {"claude-opus-5-5": (4.0, 20.0), "claude-sonnet-5-5": (2.0, 10.0)}  # US$ per million in/out
+CLAUDE_WINDOW_S = 30 * 60      # how recent the local analysis of the photo must be
+CLAUDE_IMAGE_SIDE = 1568       # longest side sent; larger only costs tokens
+CLAUDE_SYSTEM = (
+    "You help a home assistant in Brazil log meals in a nutrition diary. Its small local model could not "
+    "tell what is in this meal photo; its analysis is below and may be wrong. Look at the photo and at what "
+    "the person said, and describe the meal part by part (the rice, the beans, the protein, each side, "
+    "sauces and toppings), with the grams you estimate for this portion and how each part was prepared "
+    "(fried, breaded, grilled, roasted with oil, raw, cooked). For each part give a short search term in "
+    "English for a USDA-style food catalogue, in the form it is eaten: 'rice white cooked', 'beans black "
+    "cooked', 'chicken breast breaded fried', 'onions fried'. Never give calories or macros: the diary "
+    "calculates them from the catalogue. If another image is an order or a menu, use it for the names and "
+    "the size of the portion. Write what you are unsure of in incertezas and the questions that would "
+    "settle it in perguntas; set identificado to false only if you can't tell what the meal is at all. "
+    "Write in Brazilian Portuguese, except termo_busca.")
+CLAUDE_SCHEMA = {
+    "type": "object", "additionalProperties": False,
+    "required": ["identificado", "prato", "partes", "incertezas", "perguntas"],
+    "properties": {
+        "identificado": {"type": "boolean"},
+        "prato": {"type": "string"},
+        "partes": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False,
+            "required": ["nome", "termo_busca", "gramas", "preparo", "confianca"],
+            "properties": {
+                "nome": {"type": "string"}, "termo_busca": {"type": "string"}, "gramas": {"type": "number"},
+                "preparo": {"type": "string"}, "confianca": {"type": "string", "enum": ["alta", "media", "baixa"]},
+            }}},
+        "incertezas": {"type": "array", "items": {"type": "string"}},
+        "perguntas": {"type": "array", "items": {"type": "string"}},
+    },
+}
 
 # Sheet columns: field -> how its header starts (upper case, no accents). Order matters:
 # "GORDURA VISCERAL" before "GORDURA".
@@ -725,6 +770,109 @@ def describe_analysis(a: dict) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------- Claude, the fallback
+
+# Photos refeicao_foto analysed, by path: when, whether the local model struggled, and what it said
+_ANALYSED: dict[str, dict] = {}
+
+
+def _struggled(a: dict) -> bool:
+    """The local analysis failed, saw no food, or wasn't sure of a part or found nothing for it."""
+    result = a.get("result") or {}
+    candidates = result.get("candidates") or []
+    if a.get("status") != "done" or not result.get("isFood") or not candidates:
+        return True
+    return any(c.get("confidence") == "low" or not c.get("matches") for c in candidates)
+
+
+def claude_ready() -> bool:
+    return bool(os.environ.get("ANTHROPIC_API_KEY"))
+
+
+def _claude_log() -> Path:
+    return Path(os.environ.get("PIPA_STATE_DIR") or "~/.local/state/pipa").expanduser() / "claude-calls.jsonl"
+
+
+def claude_calls_on(day: date) -> int:
+    try:
+        lines = _claude_log().read_text().splitlines()
+    except OSError:
+        return 0
+    return sum(1 for line in lines if f'"day": "{day.isoformat()}"' in line)
+
+
+def _image_block(path: Path) -> dict:
+    from PIL import Image  # nanobot depends on Pillow
+
+    with Image.open(path) as im:
+        im = im.convert("RGB")
+        im.thumbnail((CLAUDE_IMAGE_SIDE, CLAUDE_IMAGE_SIDE))
+        buf = io.BytesIO()
+        im.save(buf, "JPEG", quality=85)
+    return {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                        "data": base64.standard_b64encode(buf.getvalue()).decode()}}
+
+
+async def ask_claude(images: list[Path], said: str, why: str, local: str) -> tuple[dict | None, str, dict]:
+    """Claude's reading of the meal: (the answer, or None with the reason in the text; a log row)."""
+    import anthropic  # nanobot depends on it
+
+    model = os.environ.get("PIPA_CLAUDE_MODEL") or CLAUDE_MODEL
+    text = (f"What the person said: {said or '(nothing)'}\nWhy the local model needs help: {why}\n"
+            f"The local model's analysis:\n{local[:3000]}")
+    row: dict[str, Any] = {"model": model, "why": why[:300], "images": len(images)}
+    client = anthropic.AsyncAnthropic(timeout=120.0, max_retries=1)
+    try:
+        response = await client.beta.messages.create(
+            model=model, max_tokens=16000, system=CLAUDE_SYSTEM,
+            betas=["server-side-fallback-2026-07-01"], fallbacks="default",
+            output_config={"effort": "medium", "format": {"type": "json_schema", "schema": CLAUDE_SCHEMA}},
+            messages=[{"role": "user", "content": [_image_block(p) for p in images] + [{"type": "text", "text": text}]}])
+    except anthropic.AuthenticationError:
+        return None, "Anthropic refused the API key (ANTHROPIC_API_KEY).", {**row, "error": "auth"}
+    except anthropic.RateLimitError:
+        return None, "Anthropic's rate limit; try again in a few minutes.", {**row, "error": "rate_limit"}
+    except anthropic.APIStatusError as e:
+        return None, f"Anthropic answered {e.status_code}: {e.message[:200]}", {**row, "error": e.status_code}
+    except anthropic.APITimeoutError:
+        return None, "Claude took longer than 2 minutes.", {**row, "error": "timeout"}
+    except anthropic.APIConnectionError:
+        return None, "Couldn't reach Anthropic's API.", {**row, "error": "connection"}
+    usage = response.usage
+    row.update(served_by=response.model, stop=response.stop_reason, input_tokens=usage.input_tokens,
+               output_tokens=usage.output_tokens, request_id=getattr(response, "_request_id", None))
+    price = CLAUDE_PRICES.get(response.model) or CLAUDE_PRICES.get(model)
+    if price:
+        row["usd"] = round((usage.input_tokens * price[0] + usage.output_tokens * price[1]) / 1e6, 4)
+    if response.stop_reason == "refusal":
+        return None, "Claude declined to answer about this photo.", row
+    if response.stop_reason == "max_tokens":
+        return None, "Claude's answer was cut off.", row
+    try:
+        answer = json.loads(next(b.text for b in response.content if b.type == "text"))
+    except (StopIteration, ValueError):
+        return None, "Claude's answer wasn't readable.", {**row, "error": "parse"}
+    return answer, "", row
+
+
+def describe_claude(answer: dict, model: str) -> str:
+    if not answer.get("identificado") or not answer.get("partes"):
+        lines = [f"Claude ({model}) couldn't tell what the meal is either."]
+    else:
+        lines = [f"Claude ({model}) sees: {answer.get('prato')}. Parts, with a catalogue search term each "
+                 "(Claude gives no calories):"]
+        for i, p in enumerate(answer["partes"], 1):
+            lines.append(f"{i}. {p.get('nome')}: ~{_fmt(round(_num(p.get('gramas'))))} g, {p.get('preparo')}, "
+                         f"confidence {p.get('confianca')}; search '{p.get('termo_busca')}'")
+    if answer.get("incertezas"):
+        lines.append("Uncertain: " + "; ".join(answer["incertezas"]))
+    if answer.get("perguntas"):
+        lines.append("Ask the person: " + " / ".join(answer["perguntas"]))
+    lines.append("Tell the person you asked Claude. Next: diario(acao='buscar') with each term, "
+                 "diario(acao='calcular') with the ids and grams, show the total, and save only after their yes.")
+    return "\n".join(lines)
+
+
 async def meal_slots() -> list[dict]:
     me = await _on("GET", "/api/v1/me")
     user = me.get("user") if isinstance(me, dict) and "user" in me else me
@@ -871,11 +1019,19 @@ class MealPhotoTool(_HealthTool):
         if isinstance(path, str):
             return path
         try:
-            return describe_analysis(await analyse_photo(path))
-        except HealthError as e:
-            return f"Couldn't analyse it: {e}."
-        except httpx.HTTPError as e:
-            return f"Couldn't reach openNutrition: {e.__class__.__name__}."
+            analysis = await analyse_photo(path)
+        except (HealthError, httpx.HTTPError) as e:
+            text = (f"Couldn't analyse it: {e}." if isinstance(e, HealthError)
+                    else f"Couldn't reach openNutrition: {e.__class__.__name__}.")
+            _ANALYSED[str(path)] = {"at": time.time(), "struggled": True, "text": text}
+            return text + (" If it still fails, ajuda_claude can look at the photo." if claude_ready() else "")
+        text = describe_analysis(analysis)
+        struggled = _struggled(analysis)
+        _ANALYSED[str(path)] = {"at": time.time(), "struggled": struggled, "text": text}
+        if struggled and claude_ready():
+            text += ("\nThe local model wasn't sure of this meal: if the person can't settle it, ajuda_claude can "
+                     "look at the photo.")
+        return text
 
 
 class DiaryTool(_HealthTool):
@@ -1177,3 +1333,71 @@ class DiaryTool(_HealthTool):
             lines.append(f"Stopped at {failed}. The items above ARE saved: never send them again; fix only "
                          "the failed one and the ones after it.")
         return "\n".join(lines)
+
+
+class ClaudeHelpTool(_HealthTool):
+    """The fallback Gabriel asked for (2026-12-07): Claude only when PiPA can't tell what a meal is."""
+
+    @classmethod
+    def enabled(cls, ctx: Any) -> bool:
+        return claude_ready() and nutrition_ready()
+
+    @property
+    def name(self) -> str:
+        return "ajuda_claude"
+
+    @property
+    def description(self) -> str:
+        return ("Asks Claude (Anthropic's model, outside the house) what is in a meal photo. Only after "
+                "refeicao_foto on that photo, and only when it failed, wasn't sure, or the person said it got the "
+                "meal wrong: never for a meal refeicao_foto identified. It answers with the parts, grams and "
+                "catalogue search terms, never calories; then search, calculate and confirm with the person as "
+                "usual. Limited to a few calls a day.")
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {"type": "object", "properties": {
+            "caminho": {"type": "string", "description": "the meal photo's path from [image: <path>], the one "
+                        "refeicao_foto analysed"},
+            "motivo": {"type": "string", "description": "why the local analysis isn't enough"},
+            "contexto": {"type": "string", "description": "what the person said about the meal (place, size, "
+                         "parts), in their words"},
+            "outras_fotos": {"type": "array", "items": {"type": "string"}, "description": "up to 2 more images "
+                             "from the message, e.g. the order or the menu"},
+            "pessoa_disse_errado": {"type": "boolean", "description": "true when the person said refeicao_foto "
+                                    "got the meal wrong"},
+        }, "required": ["caminho", "motivo"]}
+
+    async def execute(self, caminho: str, motivo: str, contexto: str | None = None,
+                      outras_fotos: list | None = None, pessoa_disse_errado: bool = False, **kwargs: Any) -> str:
+        path = _photo(caminho)
+        if isinstance(path, str):
+            return path
+        seen = _ANALYSED.get(str(path))
+        if not seen or time.time() - seen["at"] > CLAUDE_WINDOW_S:
+            return ("Not sent: run refeicao_foto on this photo first. Claude is only for a meal the local "
+                    "analysis couldn't make out.")
+        if not seen["struggled"] and not pessoa_disse_errado:
+            return ("Not sent: refeicao_foto identified this meal with confidence. Show the person its list; ask "
+                    "Claude only if they say it is wrong.")
+        today = self.now().date()
+        limit = int(os.environ.get("PIPA_CLAUDE_MAX_PER_DAY") or 5)
+        if claude_calls_on(today) >= limit:
+            return (f"Not sent: the {limit} Claude calls of today are used. Ask the person what the meal is, or "
+                    "use the local analysis.")
+        images = [path]
+        for raw in (outras_fotos or [])[:2]:
+            extra = _photo(str(raw))
+            if isinstance(extra, str):
+                return f"Not sent: {extra}"
+            if extra not in images:
+                images.append(extra)
+        answer, problem, row = await ask_claude(images, (contexto or "").strip(), motivo.strip(), seen["text"])
+        row = {"day": today.isoformat(), "time": self.now().isoformat(timespec="seconds"), **row}
+        log = _claude_log()
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("a") as f:
+            f.write(json.dumps({**row, "answer": answer}, ensure_ascii=False) + "\n")
+        if answer is None:
+            return f"Claude couldn't help: {problem} Ask the person what the meal is."
+        return describe_claude(answer, row.get("served_by") or row["model"])
