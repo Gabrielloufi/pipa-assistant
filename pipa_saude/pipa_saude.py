@@ -1786,7 +1786,15 @@ async def _resolve_name(nome: str, busca: str | None, today: date) -> dict:
     if not every:
         off, _ = await search_off(term)
         foods = off + foods
-    foods = _cooked_first(term, foods)[:3]
+    # an option without calories can't be logged; the same name and brand twice is no choice
+    ranked, seen = [], set()
+    for f in _cooked_first(term, foods):
+        twin = (L.plain(f.get("name")), L.plain(f.get("brand")), round(_kcal(f.get("nutrients")) or 0))
+        if _kcal(f.get("nutrients")) is None or twin in seen:
+            continue
+        seen.add(twin)
+        ranked.append(f)
+    foods = ranked[:3]
     if foods:
         return {"estado": "escolher", "tipo": "alimento", "opcoes": [_food_ref(f) for f in foods]}
     return {"estado": "rotulo", "tipo": "alimento"}

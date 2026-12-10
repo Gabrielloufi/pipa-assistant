@@ -481,6 +481,22 @@ def draft_note(body, request):
     return "rascunho-nota"
 
 
+def eaten_note(body, request):
+    """The message tells what the person ate or took and no diary question is open: the model is told
+    to call lancar at once (2026-12-10: it asked "vou registrar...?" first every time, and the check
+    that asks again cost a second call of 40 s)."""
+    messages = body.get("messages") or []
+    if not request["turn"] or request["after_tool"] or "diario" not in request["tools"]:
+        return None
+    if not messages or messages[-1].get("role") != "user" or not ATE.search(plain(request["user"])):
+        return None
+    append_note(messages, (
+        "[PiPA check, not written by the person] To log what the message above says was eaten or taken, call "
+        "diario(acao='lancar') now with every item, names and amounts as said, without asking first: the tool "
+        "saves what the person logged before and asks them itself about anything new."))
+    return "lancar-nota"
+
+
 def ready_text(text):
     """The text a diary result says to send to the person as it is."""
     m = re.search(r"<<<\n(.*?)\n>>>", text or "", re.S)
@@ -1054,7 +1070,7 @@ class Proxy(BaseHTTPRequestHandler):
                 body.pop("tool_choice", None)
                 raw = json.dumps(body, ensure_ascii=False).encode()
                 request["nudge"] = "pare"
-            nudged = nudge(body, request) or draft_note(body, request)
+            nudged = nudge(body, request) or draft_note(body, request) or eaten_note(body, request)
             if nudged:
                 raw = json.dumps(body, ensure_ascii=False).encode()
                 request["nudge"] = nudged

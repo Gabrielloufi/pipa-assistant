@@ -463,8 +463,8 @@ def render(draft: dict, lote: int | None, today: date, head: str = "", extra: li
         asks.append(f"• Em qual refeição foi {names}? Café da manhã, almoço, lanche ou jantar?")
     choose = newest_first([i for i in items if i.get("estado") == "escolher"])
     for i in choose:
-        opts = "\n".join(f"   {k}) {o['name'][:70]}" + (f" ({fmt(round(o['kcal100']))} kcal/100 g)"
-                                                           if o.get("kcal100") is not None else "")
+        opts = "\n".join(f"   {k}) {o['name'][:70]}" + (f", {o['brand'][:30]}" if o.get("brand") else "")
+                          + (f" ({fmt(round(o['kcal100']))} kcal/100 g)" if o.get("kcal100") is not None else "")
                           for k, o in enumerate(i.get("opcoes") or [], 1))
         asks.append(f"• {i['nome']} {_amount(i)}".rstrip() + f" — primeira vez, qual é?\n{opts}")
     for i in items:
