@@ -926,13 +926,70 @@ async def search_off(term: str) -> tuple[list[dict], str]:
     return [], problem
 
 
+# When a meal was eaten or a dose taken, if the person said it (PIPA-50: whey at breakfast and again in
+# the afternoon, and PiPA couldn't tell the second from a repeat). openNutrition keeps no time for a
+# diary entry, so 'adicionar' writes it at the start of the entry's note ("às 15:30"); a supplement
+# dose has a real takenAt.
+_LOCAL_TZ = ["UTC"]
+TIME_NOTE = re.compile(r"^\s*(?:as\s+)?(\d{1,2})[:h](\d{2})\b")
+
+
+def parse_time(value: Any) -> tuple[str | None, str]:
+    """'HH:MM' from the hora the model sent ('15:30', '15h30', '15h', '9'), or what's wrong. Not
+    'agora': 2026-12-08, the first evening with hora, the model sent 'agora' for doses the person
+    took at breakfast without saying a time, and as it became the minute of each call, every yes
+    met a new preview and PiPA asked again and again."""
+    text = _norm(str(value or "")).lower()
+    if not text:
+        return None, ""
+    m = re.fullmatch(r"(?:as\s*)?(\d{1,2})(?:\s*[:h]\s*(\d{2})?)?\s*h?", text)
+    if not m or int(m[1]) > 23 or int(m[2] or 0) > 59:
+        return None, (f"hora '{value}' isn't a time the person said. Give it as HH:MM (24 h), e.g. 15:30, only "
+                      "when they said when; otherwise leave hora out and send the same itens again.")
+    return f"{int(m[1]):02d}:{int(m[2] or 0):02d}", ""
+
+
+def _entry_time(e: dict) -> str | None:
+    """The time 'adicionar' wrote in a diary entry's note, as HH:MM."""
+    m = TIME_NOTE.match(_norm(e.get("note") or "").lower())
+    return f"{int(m[1]):02d}:{m[2]}" if m else None
+
+
+def _intake_time(i: dict) -> str | None:
+    """When a dose was taken, as local HH:MM, if someone said it: 'adicionar' writes it in the notes
+    too, or the app set a takenAt of its own. Otherwise openNutrition sets takenAt to the moment it
+    was logged, within a millisecond of createdAt, which can be hours after it was taken."""
+    m = TIME_NOTE.match(_norm(i.get("notes") or "").lower())
+    if m:
+        return f"{int(m[1]):02d}:{m[2]}"
+    try:
+        taken = datetime.fromisoformat(str(i.get("takenAt")).replace("Z", "+00:00"))
+        created = datetime.fromisoformat(str(i.get("createdAt")).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if abs((taken - created).total_seconds()) < 1:
+        return None
+    return taken.astimezone(ZoneInfo(_LOCAL_TZ[0])).strftime("%H:%M")
+
+
+def _taken_at(day: date, hhmm: str) -> str:
+    """takenAt for a dose taken at HH:MM local on that day, with its UTC offset."""
+    h, m = (int(x) for x in hhmm.split(":"))
+    return datetime(day.year, day.month, day.day, h, m, tzinfo=ZoneInfo(_LOCAL_TZ[0])).isoformat()
+
+
+def _at(hhmm: str | None) -> str:
+    return f" at {hhmm}" if hhmm else ""
+
+
 def _entry_line(e: dict) -> str:
     kcal = _kcal(e.get("nutrients"))
     amount = _fmt(_num(e.get("amount")))
     unit = e.get("unit") or ""
     unit = "porção" if unit.startswith("serving") else unit
     est = " (estimated)" if e.get("estimated") else ""
-    text = f"{e.get('name')} {amount} {unit}" + (f", {round(kcal)} kcal" if kcal is not None else "") + est
+    text = (f"{e.get('name')} {amount} {unit}" + (f", {round(kcal)} kcal" if kcal is not None else "") + est
+            + (f", at {_entry_time(e)}" if _entry_time(e) else ""))
     _ENTRY_TEXT[str(e.get("id"))] = text
     return f"[{_short(e.get('id'))}] {text}"
 
@@ -974,6 +1031,8 @@ def _intake_line(i: dict) -> str:
         amount = f"{_fmt(servings)} × {_fmt(_num(snap.get('servingQuantity')))} {snap.get('servingUnit') or 'serving'}"
     kcal = _kcal(i.get("nutrients"))
     text = f"{snap.get('name')} {amount}" + (f", {round(kcal)} kcal" if kcal else "")
+    if _intake_time(i):
+        text += f", at {_intake_time(i)}"
     if i.get("countsTowardTotals") is False:
         text += " (not counted in the totals)"
     full = str(i.get("id"))
@@ -989,12 +1048,22 @@ def _fresh(row: dict, minutes: int) -> bool:
     return created >= datetime.now(timezone.utc) - timedelta(minutes=minutes)
 
 
-def _recent_twins(entries: list[dict], slot: str, minutes: int = 20) -> set[tuple[str, float]]:
-    """(food, grams) already saved to this meal in the last minutes: sending the same list again,
-    after an error or a retry, must not save it twice."""
+def _repeats(when: str | None, at: str | None, row: dict, minutes: int) -> bool:
+    """Whether a new item at time `at` would repeat a saved one with the same food and amount. Both
+    with a time: only at the same time; one at another time is another serving (PIPA-50). Otherwise
+    when it was saved in the last minutes: sending the same list again, after an error or a retry,
+    must not save it twice."""
+    if when and at:
+        return when == at
+    return _fresh(row, minutes)
+
+
+def _recent_twins(entries: list[dict], slot: str, at: str | None = None,
+                  minutes: int = 20) -> set[tuple[str, float]]:
+    """(food, grams) already saved to this meal that a new one at `at` would repeat."""
     twins = set()
     for e in entries:
-        if e.get("mealSlot") == slot and _fresh(e, minutes):
+        if e.get("mealSlot") == slot and _repeats(_entry_time(e), at, e, minutes):
             amount = round(_num(e.get("amount")), 1)
             for key in (e.get("foodId"), e.get("recipeId"), f"name:{_norm(e.get('name') or '')}"):
                 if key:
@@ -1002,10 +1071,22 @@ def _recent_twins(entries: list[dict], slot: str, minutes: int = 20) -> set[tupl
     return twins
 
 
-def _recent_doses(intakes: list[dict], minutes: int = 20) -> set[tuple[str, float]]:
-    """(supplement, servings) logged in the last minutes, for the same reason."""
+def _recent_doses(intakes: list[dict], at: str | None = None, minutes: int = 20) -> set[tuple[str, float]]:
+    """(supplement, servings) logged already that a new dose at `at` would repeat, the same way."""
     return {(str(i["supplementId"]), round(_num(i.get("servings")), 3)) for i in intakes
-            if i.get("supplementId") and _fresh(i, minutes)}
+            if i.get("supplementId") and _repeats(_intake_time(i), at, i, minutes)}
+
+
+GENERIC_WORDS = STOPWORDS | {"sem", "zero", "light", "diet", "integral", "natural", "tipo", "sabor",
+                             "original", "tradicional", "fresh", "raw", "cru", "crua", "cozido", "cozida"}
+
+
+def _head(name: Any) -> str:
+    """The first meaningful word of a name ("whey" in "Whey Protein 80%" and in "Whey Growth"), singular."""
+    for w in _words(name):
+        if len(w) >= 3 and w not in GENERIC_WORDS and not w[0].isdigit():
+            return w[:-1] if len(w) > 4 and w.endswith("s") else w
+    return ""
 
 
 def _media_dir() -> Path:
@@ -1228,6 +1309,7 @@ async def meal_slots() -> list[dict]:
 class _HealthTool(Tool):
     def __init__(self, timezone: str = "UTC"):
         self._timezone = timezone
+        _LOCAL_TZ[0] = timezone
 
     @classmethod
     def create(cls, ctx: Any) -> "_HealthTool":
@@ -1558,8 +1640,12 @@ class DiaryTool(_HealthTool):
                 "send the list again; if it says some were saved, never send those again. One date per call: doses taken "
                 "on two days are two calls. The preview also shows what is already in that meal and that day: "
                 "compare before saving. After saving, the tool reads the diary again and says whether every item "
-                "is there; repeat that check to the person. acao='ver' shows a day's entries and supplements with "
-                "their ids. acao='apagar' removes them by id, also only after the person's yes to exactly that. "
+                "is there; repeat that check to the person. When the person says the time they ate or took it ('às "
+                "15h', 'no café às 7'), give hora: it is saved with each item, and the same food at "
+                "another time is another serving, kept apart from the first. If the preview shows the same or a "
+                "similar item on that day already and the person says they had it again, ask what time each was "
+                "and send hora. acao='ver' shows a day's entries and supplements with their ids, and the times "
+                "given. acao='apagar' removes them by id, also only after the person's yes to exactly that. "
                 "Never log a different product in place of the one the person named, not even as a placeholder. "
                 "acao='criar_suplemento' adds a supplement that isn't in openNutrition, from its label: the numbers "
                 "of the nutrition table in the photo the person sent, or that they typed, per serving; never from "
@@ -1588,6 +1674,8 @@ class DiaryTool(_HealthTool):
             "prato": {"type": "string", "description": "for 'adicionar': save the foods as one dish with this name "
                       "(e.g. 'PF médio Cumbuca, frango crocante'); the same name again updates that dish"},
             "nota": {"type": "string", "description": "for 'adicionar' with prato: where the estimate came from"},
+            "hora": {"type": "string", "description": "for 'adicionar': when it was eaten or taken, HH:MM in "
+                     "local time (24 h), only when the person said the time; leave it out when they didn't"},
             "ids": {"type": "array", "items": {"type": "string"}, "description": "for 'apagar': ids from 'ver'"},
             "rotulo": {"type": "object", "description": "for 'criar_suplemento' and 'criar_alimento': the product's "
                        "label exactly as printed (photo) or typed by the person, per serving", "properties": {
@@ -1614,11 +1702,11 @@ class DiaryTool(_HealthTool):
     async def execute(self, acao: str, termo: str | None = None, data: str | None = None,
                       refeicao: str | None = None, itens: list | None = None, analise_id: str | None = None,
                       ids: list | None = None, prato: str | None = None, nota: str | None = None,
-                      rotulo: dict | None = None, **kwargs: Any) -> str:
+                      rotulo: dict | None = None, hora: str | None = None, **kwargs: Any) -> str:
         args = {k: v for k, v in {"acao": acao, "data": data, "refeicao": refeicao, "itens": itens,
                                   "analise_id": analise_id, "ids": ids, "prato": prato, "nota": nota,
-                                  "rotulo": rotulo}.items() if v not in (None, "", [])}
-        result = await self.run(acao, termo, data, refeicao, itens, analise_id, ids, prato, nota, rotulo)
+                                  "hora": hora, "rotulo": rotulo}.items() if v not in (None, "", [])}
+        result = await self.run(acao, termo, data, refeicao, itens, analise_id, ids, prato, nota, rotulo, hora)
         if result.startswith(PREVIEW_MARKS):
             _remember_preview(args, result)
         elif result.startswith(DONE_MARKS):
@@ -1627,7 +1715,7 @@ class DiaryTool(_HealthTool):
 
     async def run(self, acao: str, termo: str | None, data: str | None, refeicao: str | None, itens: list | None,
                   analise_id: str | None, ids: list | None, prato: str | None, nota: str | None,
-                  rotulo: dict | None) -> str:
+                  rotulo: dict | None, hora: str | None = None) -> str:
         try:
             if acao == "buscar":
                 return await self.search(termo)
@@ -1645,7 +1733,10 @@ class DiaryTool(_HealthTool):
             if acao != "adicionar":
                 return ("acao must be 'buscar', 'calcular', 'adicionar', 'ver', 'apagar', 'criar_suplemento' or "
                         "'criar_alimento'.")
-            return await self.add(day, refeicao, itens, analise_id, (prato or "").strip()[:120], nota)
+            at, problem = parse_time(hora)
+            if problem:
+                return "Nothing saved: " + problem
+            return await self.add(day, refeicao, itens, analise_id, (prato or "").strip()[:120], nota, at)
         except HealthError as e:
             return f"Couldn't do it: {e}."
         except httpx.HTTPError as e:
@@ -1812,22 +1903,23 @@ class DiaryTool(_HealthTool):
     @staticmethod
     async def preview(day: date, slot: str | None, foods: list[dict], doses: list[dict], prato: str,
                       skip: set[int] = frozenset(), again: set[int] = frozenset(), seen: dict | None = None,
-                      here: list | None = None, intakes: list | None = None) -> str:
+                      here: list | None = None, intakes: list | None = None, at: str | None = None) -> str:
         """What 'adicionar' would save, with the app's numbers, for the person to agree to. skip and
         again are the item numbers (from 0, foods then doses; with prato, 0 is the whole dish)
         already in that meal from the last minutes: skipped, or saved once more because the
         person said they had another."""
-        where = f"{day.isoformat()}" + (f", {meal_label(slot)}" if slot else "")
+        where = f"{day.isoformat()}" + (f", {meal_label(slot)}" if slot else "") + (f", at {at}" if at else "")
         lines = [f"NOT SAVED YET. Show the person exactly this and ask if it is right ({where}"
                  + (f", as the dish '{prato}'" if prato else "") + "):"]
 
         def mark(n: int) -> str:
             if n in skip:
-                return " <- ALREADY IN THIS MEAL (saved in the last minutes): will NOT be saved again"
+                return (" <- ALREADY IN THIS MEAL (" + (f"at {at}" if at else "saved in the last minutes")
+                        + "): will NOT be saved again")
             if n in again:
                 return " <- already in this meal: will be saved once more, as they said they had another"
             if seen and n in seen:
-                return f" <- also on this day already: {seen[n]}"
+                return f" <- {seen[n]}"
             return ""
 
         if foods:
@@ -1856,7 +1948,10 @@ class DiaryTool(_HealthTool):
             lines.append(f"Supplements already logged on {day.isoformat()}:" + ("" if intakes else " none yet"))
             lines += [f"  - {_intake_line(i)}" for i in intakes or []]
         if seen or here or (doses and intakes):
-            lines.append("Compare with what is already there: if an item looks logged already, say so and ask.")
+            lines.append("Compare with what is already there: if an item looks logged already, say so and ask. "
+                         + ("Items already there at another time are other servings: they stay, and these are "
+                            "added." if at else "If the person had it again, ask what time each was and call "
+                            "again with hora: then both are kept, each with its time."))
         if skip:
             lines.append("Tell them which items are already in this meal and won't be saved twice. If they really had "
                          "another one, call adicionar with repetir=true on that item: that shows a new preview.")
@@ -1886,7 +1981,7 @@ class DiaryTool(_HealthTool):
 
     @staticmethod
     async def add(day: date, refeicao: str | None, itens: list | None, analise_id: str | None,
-                  prato: str = "", nota: str | None = None) -> str:
+                  prato: str = "", nota: str | None = None, at: str | None = None) -> str:
         if not itens:
             return "Give itens: [{alimento_id, gramas}, ...]."
         # Check the whole list before saving any of it
@@ -1948,7 +2043,7 @@ class DiaryTool(_HealthTool):
         if analise_id and not analysis:
             return f"Nothing saved: {analise_id} isn't an analysis id from refeicao_foto."
 
-        key = json.dumps({"day": day.isoformat(), "slot": slot, "prato": _norm(prato), "analysis": analysis,
+        key = json.dumps({"day": day.isoformat(), "slot": slot, "prato": _norm(prato), "analysis": analysis, "at": at,
                           "foods": sorted((f.get("foodId") or f.get("recipeId"), f["amount"], a)
                                           for f, a in zip(foods, food_again)),
                           "doses": sorted((d["supplementId"], d["servings"], a) for d, a in zip(doses, dose_again))})
@@ -1956,14 +2051,16 @@ class DiaryTool(_HealthTool):
         if answer in ("again", "not-yes"):
             return _waiting(answer)
 
-        # Already in this meal from the last minutes: a retry after an error or a timeout must not
-        # save it twice, but a second burger the person really had must go in (2026-12-08, the
-        # rule dropped it silently). The preview says which, and repetir=true saves it once more.
+        # Already in this meal from the last minutes, or at the same time: a retry after an error or a
+        # timeout must not save it twice, but a second burger the person really had must go in
+        # (2026-12-08, the rule dropped it silently). The preview says which, and repetir=true saves it
+        # once more. With a time on both, the same food at another time is simply another serving.
         existing = await _on("GET", f"/api/v1/diary/{day.isoformat()}")
         rows = [e for m in existing.get("meals") or [] for e in m.get("entries") or []]
         rows += (existing.get("drinks") or {}).get("entries") or []
-        twins = _recent_twins(rows, slot) if slot else set()
-        taken = _recent_doses(existing.get("supplementIntakes") or [])
+        intakes = existing.get("supplementIntakes") or []
+        twins = _recent_twins(rows, slot, at) if slot else set()
+        taken = _recent_doses(intakes, at)
         if prato:
             weight = round(sum(f["amount"] for f in foods), 1)
             dup = {0} if (f"name:{_norm(prato)}", weight) in twins else set()
@@ -1974,26 +2071,50 @@ class DiaryTool(_HealthTool):
         dup |= {n for n, d in enumerate(doses, len(foods)) if (d["supplementId"], d["servings"]) in taken}
         wanted |= {n for n, a in enumerate(dose_again, len(foods)) if a}
         if answer == "new":
-            intakes = existing.get("supplementIntakes") or []
+            def entry_where(e: dict) -> str:
+                return (f"{meal_label(str(e.get('mealSlot')))} {_fmt(_num(e.get('amount')))} {e.get('unit') or 'g'}"
+                        + _at(_entry_time(e)))
 
-            def where(match: Any) -> str:
-                return ", ".join(f"{meal_label(str(e.get('mealSlot')))} {_fmt(_num(e.get('amount')))} {e.get('unit') or 'g'}"
-                                 for e in rows if match(e))
+            def dose_where(i: dict) -> str:
+                return f"{_fmt(_num(i.get('servings')))} serving(s)" + _at(_intake_time(i))
+
+            def similar(name: str, own: str) -> str:
+                """The day's other items with the same first word, foods and supplements alike (PIPA-50:
+                the morning whey was a supplement dose, the afternoon one a food, and the preview
+                showed nothing)."""
+                head = _head(name)
+                if not head:
+                    return ""
+                hits = [f"{e.get('name')} ({entry_where(e)})" for e in rows
+                        if own not in (e.get("foodId"), e.get("recipeId")) and _head(e.get("name")) == head]
+                hits += [f"{(i.get('snapshot') or {}).get('name')} (supplement, {dose_where(i)})" for i in intakes
+                         if i.get("supplementId") != own and _head((i.get("snapshot") or {}).get("name")) == head]
+                return ", ".join(hits)
 
             seen: dict[int, str] = {}
             if prato:
-                seen[0] = where(lambda e: _norm(e.get("name") or "") == _norm(prato))
+                same = ", ".join(entry_where(e) for e in rows if _norm(e.get("name") or "") == _norm(prato))
+                seen[0] = f"also on this day already: {same}" if same else ""
             else:
                 for n, f in enumerate(foods):
                     ref = f.get("foodId") or f.get("recipeId")
-                    seen[n] = where(lambda e, ref=ref: ref in (e.get("foodId"), e.get("recipeId")))
+                    same = ", ".join(entry_where(e) for e in rows if ref in (e.get("foodId"), e.get("recipeId")))
+                    try:
+                        name = (_RECIPES.get(ref) or await _food(ref) or {}).get("name") or ""
+                    except (HealthError, httpx.HTTPError, AttributeError):
+                        name = ""
+                    like = similar(name, ref)
+                    seen[n] = "; ".join(t for t in (same and f"also on this day already: {same}",
+                                                     like and f"a similar item is on this day: {like}") if t)
             for n, d in enumerate(doses, len(foods)):
-                seen[n] = ", ".join(f"{_fmt(_num(i.get('servings')))} serving(s)" for i in intakes
-                                    if i.get("supplementId") == d["supplementId"])
+                same = ", ".join(dose_where(i) for i in intakes if i.get("supplementId") == d["supplementId"])
+                like = similar((_SUPP.get(d["supplementId"]) or {}).get("name") or "", d["supplementId"])
+                seen[n] = "; ".join(t for t in (same and f"also on this day already: {same}",
+                                                 like and f"a similar item is on this day: {like}") if t)
             seen = {n: w for n, w in seen.items() if w}
             here = [e for e in rows if slot and e.get("mealSlot") == slot]
             return await DiaryTool.preview(day, slot, foods, doses, prato, skip=dup - wanted, again=dup & wanted,
-                                           seen=seen, here=here, intakes=intakes)
+                                           seen=seen, here=here, intakes=intakes, at=at)
 
         drop = dup - wanted
         fresh_doses = [d for n, d in enumerate(doses, len(foods)) if n not in drop]
@@ -2001,13 +2122,14 @@ class DiaryTool(_HealthTool):
         skipped = len(drop)
 
         entries, logged, failed, asked = [], [], None, []
+        when = f"às {at}" if at else None    # the entry's note: openNutrition has no time for it
         if fresh_foods and prato:
             dish = await DiaryTool.save_dish(prato, fresh_foods)
             weight = _recipe_weight(dish) or round(sum(f["amount"] for f in fresh_foods), 1)
             e = await _on("POST", "/api/v1/diary/entries", body={
                 "date": day.isoformat(), "mealSlot": slot, "sourceKind": "recipe", "recipeId": dish["id"],
                 "amount": round(weight, 1), "unit": "g", "estimated": True, "aiAnalysisId": analysis,
-                "note": (nota or "").strip()[:500] or None})
+                "note": "; ".join(t for t in (when, (nota or "").strip()) if t)[:500] or None})
             entries.append(e.get("entry") if isinstance(e, dict) and "entry" in e else e)
             asked = [round(weight, 1)]
         elif fresh_foods and analysis and all(it.get("foodId") for it in fresh_foods):
@@ -2015,12 +2137,19 @@ class DiaryTool(_HealthTool):
                               body={"date": day.isoformat(), "mealSlot": slot, "items": fresh_foods})
             entries = (saved.get("entries") if isinstance(saved, dict) else saved) or []
             asked = [it["amount"] for it in fresh_foods] if len(entries) == len(fresh_foods) else [None] * len(entries)
+            if when:    # the confirmation takes no note: each entry gets it afterwards
+                for k, e in enumerate(entries):
+                    try:
+                        r = await _on("PATCH", f"/api/v1/diary/entries/{e['id']}", body={"note": when})
+                        entries[k] = r.get("entry") if isinstance(r, dict) and "entry" in r else r
+                    except (HealthError, KeyError, TypeError):
+                        pass    # check_saved reports the missing time
         else:
             for it in fresh_foods:
                 kind = "recipe" if it.get("recipeId") else "search"
                 try:
                     e = await _on("POST", "/api/v1/diary/entries", body={
-                        "date": day.isoformat(), "mealSlot": slot, "sourceKind": kind, **it})
+                        "date": day.isoformat(), "mealSlot": slot, "sourceKind": kind, **it, "note": when})
                 except HealthError as err:
                     failed = f"{(it.get('foodId') or it.get('recipeId'))[:8]} ({err})"
                     break
@@ -2029,7 +2158,8 @@ class DiaryTool(_HealthTool):
         if not failed:
             for d in fresh_doses:
                 try:
-                    r = await _on("POST", "/api/v1/intakes", body={"date": day.isoformat(), **d})
+                    r = await _on("POST", "/api/v1/intakes", body={"date": day.isoformat(), **d, **(
+                        {"takenAt": _taken_at(day, at), "notes": when} if at else {})})
                 except HealthError as err:
                     failed = f"{d['supplementId'][:8]} ({err})"
                     break
@@ -2047,19 +2177,20 @@ class DiaryTool(_HealthTool):
         if not lines:
             lines.append("Nothing new saved.")
         if skipped:
-            lines.append(f"{skipped} item(s) were already saved in the last minutes, so they were not saved again. "
+            lines.append(f"{skipped} item(s) were already saved " + (f"at {at}" if at else "in the last minutes")
+                         + ", so they were not saved again. "
                          "If the person really had another one, call adicionar with that item and repetir=true.")
         if failed:
             lines.append(f"Stopped at {failed}. The items above ARE saved: never send them again; fix only "
                          "the failed one and the ones after it.")
         if entries or logged:
             lines += await DiaryTool.check_saved(day, slot, list(zip(entries, asked + [None] * len(entries))),
-                                                 [(i, d["servings"]) for i, d in zip(logged, fresh_doses)])
+                                                 [(i, d["servings"]) for i, d in zip(logged, fresh_doses)], at)
         return "\n".join(lines)
 
     @staticmethod
     async def check_saved(day: date, slot: str | None, entries: list[tuple[Any, Any]],
-                          logged: list[tuple[Any, Any]]) -> list[str]:
+                          logged: list[tuple[Any, Any]], at: str | None = None) -> list[str]:
         """Reads the day again and checks each saved item: there, in that meal, with that amount. The
         check Gabriel asked for on 2026-12-08, so a wrong save is caught by the tool, not by him."""
         try:
@@ -2082,6 +2213,8 @@ class DiaryTool(_HealthTool):
                 problems.append(f"{name} is in {meal_label(str(back.get('mealSlot')))}, not {meal_label(slot)}")
             elif amount is not None and abs(_num(back.get("amount")) - _num(amount)) > 0.05:
                 problems.append(f"{name} has {_fmt(_num(back.get('amount')))} {back.get('unit') or ''}, not {_fmt(amount)}")
+            elif at and _entry_time(back) != at:
+                problems.append(f"{name} is saved without the time {at}")
         for i, servings in logged:
             if not isinstance(i, dict):
                 continue
@@ -2091,6 +2224,8 @@ class DiaryTool(_HealthTool):
                 problems.append(f"{name} is not among the supplements of {day.isoformat()}")
             elif abs(_num(back.get("servings")) - _num(servings)) > 0.001:
                 problems.append(f"{name} has {_fmt(_num(back.get('servings')))} servings, not {_fmt(servings)}")
+            elif at and _intake_time(back) != at:
+                problems.append(f"{name} is saved as taken at {_intake_time(back) or 'the time it was logged'}, not {at}")
         n = len(entries) + len(logged)
         out = (["CHECK FAILED, tell the person exactly this: " + "; ".join(problems) + "."] if problems else
                [f"Checked: read {day.isoformat()} again and the {n} saved item(s) are there as asked."])
