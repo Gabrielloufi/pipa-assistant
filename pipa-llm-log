@@ -387,6 +387,129 @@ def nudge(body, request):
     return "pendente"
 
 
+# ---------------------------------------------------------------- the diary's draft (PIPA-51)
+
+DRAFTS = STATE / "rascunho"
+DRAFT_MAX_S = 6 * 3600  # pipa_lancar's DRAFT_MAX_S
+READY = "RESPOSTA PRONTA"
+# Kept in step with pipa_lancar.answer_kind: a message that only answers the diary's question
+UNDO = re.compile(r"^(desfaz|desfazer|desfaca|cancela|cancelar|apaga|apagar)( (isso|tudo|o ultimo|a ultima|"
+                  r"o que (voce )?(salvou|lancou)|esse lancamento))?$")
+MEAL_ONLY = re.compile(r"^((foi|era|e|eh) )?((no|na|de|do|da|pro|pra) )?(cafe( da (manha|tarde))?|almoco|janta(r)?|"
+                       r"lanches?|lanche da (manha|tarde)|ceia|pre[ -]?treino|pos[ -]?treino)$")
+NUMBERS_ONLY = re.compile(r"^(opcao |a |o |numero )?\d{1,2}((\s*(,|e|/|\s)\s*)\d{1,2})*$")
+OPEN_STATES = {"confirmar": "waiting for a yes", "escolher": "which product", "refeicao": "which meal",
+               "gramas": "how many grams"}
+
+
+def answer_kind(text):
+    """'undo', 'answer' or None, for the person's message (a voice message's transcription too)."""
+    text = re.sub(r"^\[transcription:\s*(.*?)\]\s*$", r"\1", (text or "").strip(), flags=re.S)
+    t = unicodedata.normalize("NFKD", command_word(text)).encode("ascii", "ignore").decode()
+    t = re.sub(r"\s+", " ", t).strip()
+    if UNDO.match(t):
+        return "undo"
+    if is_yes(t) or NUMBERS_ONLY.match(t) or MEAL_ONLY.match(t):
+        return "answer"
+    return None
+
+
+def draft_for(session):
+    """pipa_saude's draft for this conversation (pipa_lancar.draft_path), or None."""
+    if not session:
+        return None
+    try:
+        d = json.loads((DRAFTS / (hashlib.sha1(session.encode()).hexdigest()[:16] + ".json")).read_text())
+    except (OSError, ValueError):
+        return None
+    return d if time.time() - float(d.get("updated") or 0) <= DRAFT_MAX_S else None
+
+
+def routed_call(body, request):
+    """(arguments for diario, log tag) when the message only answers the diary's open question: a yes,
+    numbers, a meal, "desfaz". The call is made here, without the model: 9B took a minute to make it
+    and sometimes made another (2026-12-10: "sim" got a new search and the same preview again)."""
+    messages = body.get("messages") or []
+    if not request["turn"] or request["after_tool"] or "diario" not in request["tools"]:
+        return None
+    if not messages or messages[-1].get("role") != "user":
+        return None
+    d = draft_for(request["session"])
+    if not d:
+        return None
+    older = pending_for(request["session"])  # a preview of the older 'adicionar' flow, if newer
+    if older and float(older[1].get("at") or 0) > float(d.get("updated") or 0):
+        return None
+    kind = answer_kind(request["user"])
+    if kind == "undo" and d.get("lotes"):
+        return {"acao": "desfazer"}, "rascunho-desfazer"
+    if kind == "answer" and d.get("aberta"):
+        return {"acao": "responder"}, "rascunho-responder"
+    return None
+
+
+def draft_note(body, request):
+    """A question of the diary is open and the message isn't a plain answer: the model is told what is
+    open and which call answers it, corrects it or logs something new."""
+    messages = body.get("messages") or []
+    if not request["turn"] or request["after_tool"] or "diario" not in request["tools"]:
+        return None
+    if not messages or messages[-1].get("role") != "user":
+        return None
+    d = draft_for(request["session"])
+    if not d or not d.get("aberta"):
+        return None
+    items = [f"{i.get('n')}) {i.get('nome')} ({OPEN_STATES[i.get('estado')]})" for i in d.get("itens") or []
+             if i.get("estado") in OPEN_STATES]
+    append_note(messages, (
+        "[PiPA check, not written by the person] The diary has a question open in this conversation: "
+        + "; ".join(items) + ". If the message above answers it, even in part ('almoço, e o arroz é o 2'), call "
+        "diario(acao='responder'). If it corrects items, call diario(acao='corrigir', itens=[{numero, ...}]); if it "
+        "logs something new, diario(acao='lancar'). If it is about something else, answer that: the question stays "
+        "open."))
+    return "rascunho-nota"
+
+
+def ready_text(text):
+    """The text a diary result says to send to the person as it is."""
+    m = re.search(r"<<<\n(.*?)\n>>>", text or "", re.S)
+    return m.group(1) if (text or "").startswith(READY) and m else None
+
+
+def ready_reply(messages):
+    """The ready texts, when every call the model just made answered with one: nothing is left for the
+    model to add, and its rewrites lost or changed items before."""
+    if not messages or messages[-1].get("role") != "tool":
+        return None
+    i, results = len(messages) - 1, []
+    while i >= 0 and messages[i].get("role") == "tool":
+        results.append(text_of(messages[i].get("content")))
+        i -= 1
+    calls = (messages[i].get("tool_calls") or []) if i >= 0 and messages[i].get("role") == "assistant" else []
+    if not calls or len(calls) != len(results):
+        return None
+    texts = [ready_text(r) for r in reversed(results)]
+    return "\n\n".join(dict.fromkeys(texts)) if all(texts) else None
+
+
+def ready_in_turn(messages):
+    """The ready texts of diary results since the person's last message, oldest first."""
+    found = []
+    for m in reversed(messages):
+        if m.get("role") == "user":
+            break
+        if m.get("role") == "tool":
+            t = ready_text(text_of(m.get("content")))
+            if t:
+                found.append(t)
+    return list(dict.fromkeys(reversed(found)))
+
+
+def stopped(messages):
+    """The last tool result is pipa_saude's PARE: the same call failed twice; the model must ask."""
+    return bool(messages) and messages[-1].get("role") == "tool" and text_of(messages[-1].get("content")).startswith("PARE:")
+
+
 def append_note(messages, note):
     """Adds a note for the model to the last message (the person's), in place."""
     last = messages[-1]
@@ -812,6 +935,26 @@ def answer_bytes(body, text):
     return "application/json", data.encode()
 
 
+def tool_call_bytes(body, name, args):
+    """(content type, bytes) of an OpenAI-style answer that is one tool call, streamed if it was asked so."""
+    common = {"id": f"pipa-{int(time.time() * 1000)}", "created": int(time.time()), "model": body.get("model")}
+    call = {"id": f"call_pipa{int(time.time() * 1000)}", "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+    if body.get("stream"):
+        chunks = [{**common, "object": "chat.completion.chunk",
+                   "choices": [{"index": 0, "delta": {"role": "assistant", "content": None,
+                                                      "tool_calls": [{"index": 0, **call}]}, "finish_reason": None}]},
+                  {**common, "object": "chat.completion.chunk",
+                   "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}]
+        data = "".join(f"data: {json.dumps(c, ensure_ascii=False)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+        return "text/event-stream", data.encode()
+    data = json.dumps({**common, "object": "chat.completion",
+                       "choices": [{"index": 0, "message": {"role": "assistant", "content": None, "tool_calls": [call]},
+                                    "finish_reason": "tool_calls"}],
+                       "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}}, ensure_ascii=False)
+    return "application/json", data.encode()
+
+
 class Proxy(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -856,6 +999,24 @@ class Proxy(BaseHTTPRequestHandler):
                 reply = PAUSED_NOW
             elif PAUSE.exists():
                 reply = PAUSED
+            elif request["turn"] and "?" not in request["user"] and (ready := ready_reply(body.get("messages") or [])):
+                # (a question in the message still goes to the model; checked() puts the ready text first)
+                self.reply_without_model(body, ready)
+                write_log({"time": datetime.now().isoformat(timespec="seconds"), **request, "status": 200,
+                           "content": ready, "ready_reply": True, "seconds": round(time.monotonic() - start, 2)})
+                return
+            elif routed := routed_call(body, request):
+                args, tag = routed
+                kind, data = tool_call_bytes(body, "diario", args)
+                self.send_response(200)
+                self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                write_log({"time": datetime.now().isoformat(timespec="seconds"), **request, "status": 200,
+                           "nudge": tag, "tool_calls": [{"name": "diario", "arguments": json.dumps(args)}],
+                           "seconds": round(time.monotonic() - start, 2)})
+                return
             elif GPU_HOLD.exists():
                 if not request["turn"]:  # nanobot's own work: an error, never text it would keep
                     self.refuse_held()
@@ -870,7 +1031,12 @@ class Proxy(BaseHTTPRequestHandler):
                            "content": reply, "paused": "gpu" if reply == GPU_HELD else True,
                            "seconds": round(time.monotonic() - start, 2)})
                 return
-            nudged = nudge(body, request)
+            if request["after_tool"] and stopped(body.get("messages") or []):
+                body.pop("tools", None)  # an answer in words only: the next call would fail again
+                body.pop("tool_choice", None)
+                raw = json.dumps(body, ensure_ascii=False).encode()
+                request["nudge"] = "pare"
+            nudged = nudge(body, request) or draft_note(body, request)
             if nudged:
                 raw = json.dumps(body, ensure_ascii=False).encode()
                 request["nudge"] = nudged
@@ -977,6 +1143,20 @@ class Proxy(BaseHTTPRequestHandler):
         result = first[4]
         if gone():  # nanobot hung up while the model answered: nothing more to do for it
             log(status=first[0], **result)
+            return
+        ready = ready_in_turn(body.get("messages") or [])
+        if ready and first[0] == 200 and not result.get("tool_calls"):
+            # the diary's text goes as it is; what the model added goes after it only when it is about
+            # something else (2026-12-10: its own lists dropped items and claimed saves)
+            content = re.sub(r"<think>.*?</think>", "", result.get("content") or "", flags=re.S).strip()
+            if all(plain(t)[:60] in plain(content) for t in ready):
+                send(first)
+                log(status=200, **result)
+                return
+            extra = content if content and not DIARY_WORDS.search(plain(content)) else ""
+            text = "\n\n".join(ready + ([extra] if extra else []))
+            send_text(text)
+            log(status=200, **{**result, "content": text}, ready_reply="final")
             return
         problem = reply_problem(body.get("messages") or [], result, request["tools"]) if first[0] == 200 else None
         if not problem:
