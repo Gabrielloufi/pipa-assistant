@@ -1781,7 +1781,7 @@ async def _resolve_name(nome: str, busca: str | None, today: date) -> dict:
         return {"estado": "rotulo", "tipo": "alimento",
                 "motivo": f"o suplemento {supp['name']} tem proteína, carboidrato, gordura ou fibra, então entra como "
                           "alimento numa refeição, e ainda não existe como alimento"}
-    term = (busca or nome).strip()
+    term = busca.strip() if busca and busca.strip() else L.singular_name(nome)
     foods, every = await catalogue(term)
     if not every:
         off, _ = await search_off(term)

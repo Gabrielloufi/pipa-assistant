@@ -47,11 +47,41 @@ def words(text: Any) -> list[str]:
 
 
 def _singular(w: str) -> str:
-    if len(w) > 4 and w.endswith("oes"):
+    """A plain word's singular, roughly: paes -> pao, limoes -> limao, pasteis -> pastel, ovos -> ovo."""
+    if len(w) >= 4 and w.endswith(("oes", "aes")):
         return w[:-3] + "ao"
+    if len(w) > 4 and w.endswith(("ais", "eis")):
+        return w[:-2] + "l"
+    if len(w) > 3 and w.endswith("ns"):
+        return w[:-2] + "m"
     if len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
         return w[:-1]
     return w
+
+
+def singular_name(name: Any) -> str:
+    """The name to search the catalogue with, its words in the singular and accents kept ("pães de
+    queijo" -> "pão de queijo"): a plural found nothing near ("pães" isn't "pão"). A word ending in an
+    accented vowel and s is not a plural (francês, ananás)."""
+    out = []
+    for w in str(name or "").split():
+        p = plain(w)
+        if (len(p) > 3 and p.endswith("s") and not p.endswith("ss") and len(w) == len(p)
+                and not re.search(r"[áéíóúâêô]s$", w.lower()) and p not in NOT_PLURAL):
+            if p.endswith(("oes", "aes")):
+                w = w[:-3] + "ão"
+            elif p.endswith(("ais", "eis")) and len(p) > 4:
+                w = w[:-2] + "l" if w[-3] in "aei" else w[:-3] + w[-3].translate(str.maketrans("áéí", "aei")) + "l"
+            elif p.endswith("ns"):
+                w = w[:-2] + "m"
+            else:
+                w = w[:-1]
+        out.append(w)
+    return " ".join(out)
+
+
+NOT_PLURAL = {"lapis", "tenis", "onibus", "virus", "pires", "atlas", "simples", "mais", "menos", "tres", "seis",
+              "cuscus", "chips", "nuggets", "corn flakes", "flakes", "oats", "nachos"}
 
 
 def key(name: Any) -> str:
@@ -433,10 +463,10 @@ def render(draft: dict, lote: int | None, today: date, head: str = "", extra: li
         asks.append(f"• Em qual refeição foi {names}? Café da manhã, almoço, lanche ou jantar?")
     choose = newest_first([i for i in items if i.get("estado") == "escolher"])
     for i in choose:
-        opts = "  ".join(f"{k}) {o['name'][:70]}" + (f" ({fmt(round(o['kcal100']))} kcal/100 g)"
-                                                       if o.get("kcal100") is not None else "")
-                         for k, o in enumerate(i.get("opcoes") or [], 1))
-        asks.append(f"• {i['nome']} {_amount(i)}".rstrip() + f" — primeira vez, qual é? {opts}")
+        opts = "\n".join(f"   {k}) {o['name'][:70]}" + (f" ({fmt(round(o['kcal100']))} kcal/100 g)"
+                                                           if o.get("kcal100") is not None else "")
+                          for k, o in enumerate(i.get("opcoes") or [], 1))
+        asks.append(f"• {i['nome']} {_amount(i)}".rstrip() + f" — primeira vez, qual é?\n{opts}")
     for i in items:
         if i.get("estado") == "gramas":
             asks.append(f"• Quantos gramas de {i['nome']}?")
@@ -449,6 +479,8 @@ def render(draft: dict, lote: int | None, today: date, head: str = "", extra: li
         out += asks
         if len(choose) > 1:
             out.append("Responda com os números na ordem (ex.: \"2 e 1\").")
+        if choose:
+            out.append("Se não for nenhum, diga o nome com a marca ou mande a foto do rótulo.")
     out += extra or []
     if saved:
         out.append("Se algo estiver errado, diga \"desfaz\" ou corrija pelo nome.")

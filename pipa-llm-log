@@ -151,6 +151,10 @@ PREVIEW_ANY = re.compile(r"^\s*- \[[0-9a-f]{8}\] (?:supplement )?(.+?)(?=,|:| \d
 # ...a food's amount on one of its lines, and a question about saving it ("Quer salvar esse registro?")
 FOOD_AMOUNT = re.compile(r"\d\s*(g|gramas?|ml)\b")
 SAVE_ASK = re.compile(r"\b(salv|registr|adicion|lanc|anot|cri)\w*")
+# The person's message tells what they ate or took (accents removed), or asks for something to be logged:
+# the second only counts with a diary word in the message or the answer (not "anota um lembrete")
+ATE = re.compile(r"\b(comi|comemos|tomei|almocei|jantei|lanchei|bebi|belisquei)\b")
+LOG_IT = re.compile(r"\b(registra|registre|lanca|lance|anota|anote|adiciona|adicione|coloca|coloque|bota|bote)\b")
 SIMILAR_NAME = re.compile(r"(?:a similar item is on this day: |\), )([^(;\n]+?) \(")
 LIST_LINE = re.compile(r"^\s*(?:[-*\u2022]|\d+[.)])\s+(.*\d.*)$", re.M)
 CHECK_NOTE = {
@@ -158,17 +162,23 @@ CHECK_NOTE = {
         "[PiPA check, not written by the person] Your answer above says something was saved, registered, "
         "added or removed in the diary, but no tool did that in this turn: no tool answered 'Saved to', "
         "'Supplements logged' or 'Removed from'. So the diary did not change, whatever earlier messages or a "
-        "summary say. Answer again without saying it is saved. If the person wants it saved, call diario "
-        "now: acao='adicionar' with the ids shows the preview to confirm (search first if you don't have "
-        "the ids); acao='ver' shows what is really in the diary."),
+        "summary say. Answer again without saying it is saved. If the person wants it logged, call diario "
+        "now: acao='lancar' with every item as they said it (names and amounts, no ids), or acao='responder' "
+        "when they answered the diary's question; acao='ver' shows what is really in the diary."),
     "disse que buscou": (
         "[PiPA check, not written by the person] Your answer above says you searched, found or checked "
         "something, but no tool was called in this turn, so that did not happen. Call the tool now."),
     "previa sem ferramenta": (
         "[PiPA check, not written by the person] Your answer above shows a list to confirm that you wrote "
         "yourself: no tool made it in this turn. A yes to it would not save or create what it shows. Call "
-        "the tool now with what the person asked for, or with the change they asked (search first for a food "
-        "you have no id for); its preview is the one they must see."),
+        "the tool now: diario(acao='lancar') with every item as the person said it (names and amounts, no "
+        "ids), or acao='corrigir' for a change to items already listed; the tool's reply is the one they "
+        "must see."),
+    "pediu sim antes de lancar": (
+        "[PiPA check, not written by the person] The person told you what they ate or took, and your answer "
+        "above asks them to confirm before logging. Don't: call diario(acao='lancar') now with every item of "
+        "their message, each with the name as they said it and gramas or porcao, and refeicao if they said "
+        "it. The tool saves only what they logged before and asks them itself about anything new."),
     "prometeu sem fazer": (
         "[PiPA check, not written by the person] Your answer above says you will do something now (search, "
         "save, check...), but it ended without calling any tool, so nothing would happen and the person "
@@ -181,6 +191,7 @@ CHECK_WARNING = {
                         "Peça de novo.)",
     "prometeu sem fazer": "(Conferência automática da PiPA: eu disse que ia fazer, mas não fiz nada. "
                           "Peça de novo.)",
+    "pediu sim antes de lancar": "(Conferência automática da PiPA: nada foi lançado ainda.)",
     "previa sem ferramenta": "(Conferência automática da PiPA: essa lista fui eu que escrevi, não veio da "
                              "ferramenta. Não responda sim a ela: peça a mudança de novo.)",
 }
@@ -711,6 +722,13 @@ def reply_problem(messages, result, tools):
                  or "kcal" in text and any(FOOD_AMOUNT.search(l) for l in lines))
             and ASKS.search(text) and SAVE_ASK.search(" ".join(s for s in sentences(text) if ASKS.search(s)))):
         return "previa sem ferramenta"
+    # PIPA-51 (2026-12-10): "comi 2 pães de queijo" got "vou registrar os 2 pães de queijo...?" with no
+    # call; lancar saves what is known and asks about the rest itself
+    said_ate = plain(newest_user_text(messages))
+    if ("diario" in tools and not tool_in_turn(messages)
+            and (ATE.search(said_ate) or LOG_IT.search(said_ate) and DIARY_WORDS.search(said_ate + " " + text))
+            and ASKS.search(text) and SAVE_ASK.search(" ".join(s for s in sentences(text) if ASKS.search(s)))):
+        return "pediu sim antes de lancar"
     if not ASKS.search(text) and any(PROMISE.search(s) for s in said):
         return "prometeu sem fazer"
     return None
