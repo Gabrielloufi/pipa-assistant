@@ -17,4 +17,4 @@ diario = "pipa_saude:DiaryTool"
 ajuda_claude = "pipa_saude:ClaudeHelpTool"
 
 [tool.setuptools]
-py-modules = ["pipa_saude"]
+py-modules = ["pipa_saude", "pipa_lancar"]

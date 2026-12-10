@@ -229,16 +229,17 @@ The `pipa_saude` plugin gives PiPA three tools. Each part loads only when it is 
   `OPENGYM_TOOLS` in `configure.py`): read routines, the week's plan and past sessions, find an
   exercise, change a routine, log a session. All 16 would add ~9.3k tokens to every request.
 - **`refeicao_foto`**: sends a meal photo to openNutrition's own photo analysis, which names
-  the foods, estimates grams and matches them to its catalogue. It saves nothing.
-- **`diario`**: openNutrition's food diary: search the catalogue and the supplements, add foods
-  to a meal (the photo analysis's or ones found by name, e.g. from a voice note) and supplements
-  to the day (in grams or servings), see a day, remove entries. The meal can be named the way
-  people say it in Portuguese: "lanche da manhã" is snacks, "janta" is dinner.
-  - A dish that isn't in the catalogue (a restaurant or delivery meal) is built from its parts:
-    `calcular` adds them up without saving, and `adicionar` with `prato` saves them as one
-    openNutrition recipe (it calculates the nutrients) and logs it marked as an estimate.
-    `buscar` finds the saved dishes, so the same order next time is one step. PiPA's own web
-    search (`pipa_web`) helps when a chain publishes its nutrition or portion sizes.
+  the foods, estimates grams and matches them to its catalogue. It saves nothing: the foods
+  become a numbered list to check, one line per food (see [Logging food](#logging-food)).
+- **`diario`**: openNutrition's food diary. `lancar` logs what the person said they ate or took,
+  by name and amount (see [Logging food](#logging-food)); `responder`, `corrigir` and `desfazer`
+  answer, change and undo it. The older actions remain: search the catalogue and the
+  supplements, add foods by id, see a day, remove entries. The meal can be named the way people
+  say it in Portuguese: "lanche da manhã" is snacks, "janta" is dinner.
+  - A restaurant dish saved earlier as an openNutrition recipe (`adicionar` with `prato`) is
+    found by `buscar`. A photo of a plate, or a dish named with a meal word or a date, is never
+    saved as one dish: those are separate items. PiPA's own web search (`pipa_web`) helps when a
+    chain publishes its nutrition or portion sizes.
   - `buscar` takes openNutrition's first 50 results and puts first the names that fit the words
     (`milk chocolate` lists "Candies, milk chocolate" before the chocolate milks). When nothing
     in the catalogue has all the words, as with a brand, it asks Open Food Facts through
@@ -404,6 +405,41 @@ While the file `~/.local/state/pipa/gpu-liberada` exists (`PIPA_GPU_HOLD` moves 
 Gabe Link Hub creates the file on "Limpar PiPA" and removes it on "Carregar PiPA" (the stack's
 `"hold"`). **despausar** removes it too. Every person's PiPA reads the same file, since they
 share the GPU, and the model-call page shows it.
+
+## Logging food
+
+The model only passes what the person said: `diario(acao="lancar", itens=[{nome, gramas or
+porcao}], refeicao)`. `pipa_saude` does the rest and writes the reply itself:
+
+- **Finding each item**, in this order: the person's own names (`apelidos.json` in the state
+  directory, learned from their answers: "contrafilé" is the steak they chose the first time),
+  their last 21 days in the diary, their own supplements, then the catalogue and Open Food
+  Facts. Meat in a meal is taken cooked, and cooked grains before raw ones.
+- **Where it goes:** a supplement with at least 1 g of protein, carbs, fat or fibre per serving
+  is logged as a food (its twin in the catalogue) in the meal named, or in snacks; one with only
+  micronutrients goes to the day's supplements. A food with no meal named gets one question for
+  all items.
+- **Amounts:** grams as said, or the person's words ("metade", "1 colher de sopa", "2 unidades")
+  read against the food's servings, a portion learned for that name, or household measures; the
+  reply says how many grams were used.
+- **What is saved at once:** items the person has logged before. New or ambiguous ones (a first
+  time, several catalogue matches, no amount) get one numbered question; their answer ("2",
+  "almoço", "sim") becomes an alias for next time. Repeats are always separate entries; only the
+  same message processed twice is skipped. The time is the message's, unless they said another.
+- **The draft:** each conversation's list lives in `rascunho/` in the state directory for 6
+  hours. `corrigir` changes only the items it names (`numero`, new grams, meal or name, or
+  `remover`), `desfazer` removes the last batch saved (3 hours), and nothing else deletes
+  entries. A photo opens the same draft, with every food on its own line.
+- **The reply:** the tool's result starts with `RESPOSTA PRONTA` and holds the pt-BR text between
+  `<<<` and `>>>`. `pipa-llm-log` sends that text to the person as it is, without another model
+  call; when the model also called other tools or the person asked something else, its answer
+  goes after the text, and a model answer that rewrote the diary's list is replaced by it.
+- **Answers without the model:** while the draft has a question open, a message that is only a
+  yes, numbers or a meal ("sim", "o 2", "[transcription: almoço]") is turned by `pipa-llm-log`
+  into `diario(acao="responder")` directly, and "desfaz" into `desfazer`. Anything else reaches
+  the model with a note saying what is open.
+- **Loops:** the same failing call twice gets `PARE` from the tool, and `pipa-llm-log` takes the
+  tools out of the next request, so the model explains and asks instead of trying a 12th time.
 
 ## A yes to a preview
 

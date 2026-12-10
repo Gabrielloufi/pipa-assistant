@@ -2,11 +2,12 @@
 
   medidas         a day's weigh-in and body composition: write it to a Google Sheet and to
                   openGym, see the last days, or remove a day (both, or one of them)
-  refeicao_foto   what openNutrition's own photo analysis sees on a plate the person sent,
-                  with catalogue matches; saves nothing
-  diario          openNutrition's food diary: search the catalogue (and Open Food Facts' labels
-                  when nothing in it has all the words), add foods (also the result of
-                  refeicao_foto), see a day, remove entries
+  refeicao_foto   what openNutrition's own photo analysis sees on a plate the person sent: the
+                  foods and grams become a draft of separate items, saved after the person's yes
+  diario          openNutrition's food diary. 'lancar' logs what the person ate or took by name, in
+                  a draft kept per conversation (pipa_lancar: aliases, rules, the reply in pt-BR),
+                  with 'responder', 'corrigir' and 'desfazer' for what follows; also search the
+                  catalogue (and Open Food Facts' labels), add by id, see a day, remove entries
   ajuda_claude    only when refeicao_foto couldn't tell what a meal is (or the person said it
                   got it wrong), or two searches didn't find a food told in words: asks Claude,
                   through Anthropic's API, for the parts and grams of a photo or the name of a food,
@@ -58,6 +59,8 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from nanobot.agent.tools.base import Tool
+
+import pipa_lancar as L
 
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 SHEETS = "https://sheets.googleapis.com/v4/spreadsheets"
@@ -546,6 +549,9 @@ UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 # tools have shown, by their first 8 characters, plus what each entry was, for 'apagar'
 _SEEN: dict[str, str] = {}
 _ENTRY_TEXT: dict[str, str] = {}
+# The food of each diary entry shown: an entry's id sent as a food is taken as its food (2026-12-10:
+# the farofa's entry id went to 'adicionar' as a food, and openNutrition answered 404)
+_ENTRY_FOOD: dict[str, str] = {}
 # What each shown id is ('supplement', 'intake'; foods and diary entries are the default) and the
 # supplements shown, by full id: 'adicionar' and 'apagar' pick the endpoint from it
 _KIND: dict[str, str] = {}
@@ -814,6 +820,11 @@ def _confirmed(what: str, key: str) -> str:
             del _PENDING[slot]
             return "yes"
         return "again"
+    if waiting and turn and waiting["turn"] != turn and L.says_save(_person_said()):
+        # 2026-12-10: "foram 90g de carré suíno. corrija e depois pode salvar" got a new preview and two
+        # more yeses: a change that comes with the permission to save is saved as changed
+        del _PENDING[slot]
+        return "yes"
     _PENDING[slot] = {"key": key, "turn": turn, "at": time.time()}
     return "new"
 
@@ -991,6 +1002,8 @@ def _entry_line(e: dict) -> str:
     text = (f"{e.get('name')} {amount} {unit}" + (f", {round(kcal)} kcal" if kcal is not None else "") + est
             + (f", at {_entry_time(e)}" if _entry_time(e) else ""))
     _ENTRY_TEXT[str(e.get("id"))] = text
+    if e.get("foodId"):
+        _ENTRY_FOOD[str(e.get("id"))] = str(e["foodId"])
     return f"[{_short(e.get('id'))}] {text}"
 
 
@@ -1428,18 +1441,23 @@ class MealPhotoTool(_HealthTool):
 
     @property
     def description(self) -> str:
-        return ("Sends a photo of food the person sent to openNutrition's meal analysis, which names the foods, "
-                "estimates grams and matches them to its food catalogue. Use it when they want to log a meal from a "
-                "photo. It saves nothing: show them the result and save with diario(acao='adicionar') once they "
-                "agree. Pass the path exactly as the message shows it in [image: <path>]. Takes up to a minute.")
+        return ("Sends a photo of food the person sent to openNutrition's meal analysis, when they want to log "
+                "that meal. The foods and grams it sees become a numbered list, each food a separate item, waiting "
+                "for the person's yes: its result is the reply, which reaches the person by itself. Give refeicao "
+                "and data when the person said them ('lança esse almoço'). Their corrections go to "
+                "diario(acao='corrigir', itens=[{numero, ...}]), their yes to diario(acao='responder'). Pass the "
+                "path exactly as the message shows it in [image: <path>]. Takes up to a minute.")
 
     @property
     def parameters(self) -> dict[str, Any]:
         return {"type": "object", "properties": {
             "caminho": {"type": "string", "description": "The image's path from the message's [image: <path>]"},
+            "refeicao": {"type": "string", "description": "the meal, when the person said it"},
+            "data": {"type": "string", "description": "YYYY-MM-DD, only when it isn't today"},
         }, "required": ["caminho"]}
 
-    async def execute(self, caminho: str, **kwargs: Any) -> str:
+    async def execute(self, caminho: str, refeicao: str | None = None, data: str | None = None,
+                      **kwargs: Any) -> str:
         path = _photo(caminho)
         if isinstance(path, str):
             return path
@@ -1453,6 +1471,11 @@ class MealPhotoTool(_HealthTool):
         text = describe_analysis(analysis)
         struggled = _struggled(analysis)
         _ANALYSED[str(path)] = {"at": time.time(), "struggled": struggled, "text": text}
+        if analysis.get("status") == "done" and (analysis.get("result") or {}).get("isFood"):
+            try:
+                text = await photo_draft(self, analysis, refeicao, data, str(path))
+            except (HealthError, httpx.HTTPError) as e:
+                text += f"\n(The draft couldn't be made: {e}.)"
         if struggled and claude_ready():
             text += ("\nThe local model wasn't sure of this meal: if the person can't settle it, ajuda_claude can "
                      "look at the photo.")
@@ -1564,6 +1587,10 @@ def food_body(rotulo: Any) -> tuple[dict | None, str, list[str]]:
     quantity = _num(rotulo.get("porcao_quantidade"))
     basis = "ml" if unit in ("ml", "mililitro", "mililitros") else "g"
     weight = _num(rotulo.get("porcao_gramas")) or (quantity if unit in _G_OR_ML else 0)
+    column0 = _norm(str(rotulo.get("valores_por") or "")).lower().replace(" ", "")
+    if not weight and column0 in ("100g", "100ml", "100"):
+        # 2026-12-10: a label with only the 100 g column; the same call failed 12 times on porcao_gramas
+        weight = 100.0
     # 2026-12-08: with a yes/no "por_100" the 9B model left it out and per-100 g values were divided by
     # the serving; naming the column is a choice it has to make
     column = _norm(str(rotulo.get("valores_por") or "")).lower().replace(" ", "")
@@ -1612,6 +1639,463 @@ def food_body(rotulo: Any) -> tuple[dict | None, str, list[str]]:
     return body, "", other
 
 
+# ---------------------------------------------------------------- logging by name (PIPA-51)
+
+# A meat the photo or the person names is cooked: a RAW one counts a different food (2026-12-10:
+# "contrafilé" became a raw ribeye, 124 kcal/100 g)
+MEAT = re.compile(r"\b(beef|pork|chicken|turkey|lamb|veal|steak|loin|chops?|sausages?|fish|salmon|tuna|shrimp|"
+                  r"eggs?|ham|bacon)\b", re.I)
+HISTORY_DAYS = 21
+# Diary days read for the person's history; a past day is kept for the process, today for a minute
+_DAYS: dict[str, tuple[float, dict]] = {}
+# Calls that failed, by conversation and arguments: the second identical failure stops the loop
+# (2026-12-10: the same criar_alimento failed 12 times in 45 s)
+_FAILED: dict[str, tuple[int, float]] = {}
+FAIL_MARKS = ("Nothing", "Can't", "Couldn't", "Still NOT", "Give ", "acao must", "Each item")
+_SLOTS: list[list[dict]] = []
+
+
+async def _meal_slots() -> list[dict]:
+    if not _SLOTS:
+        _SLOTS.append(await meal_slots())
+    return _SLOTS[0]
+
+
+async def _diary_day(day: date, fresh: bool = False) -> dict:
+    k = day.isoformat()
+    hit = _DAYS.get(k)
+    today = datetime.now(ZoneInfo(_LOCAL_TZ[0])).date()
+    if hit and not fresh and (day < today or time.time() - hit[0] < 60):
+        return hit[1]
+    d = await _on("GET", f"/api/v1/diary/{k}")
+    _DAYS[k] = (time.time(), d)
+    return d
+
+
+def _food_ref(f: dict) -> dict:
+    """What the draft keeps of a catalogue food."""
+    if f.get("id"):
+        _FOODS[str(f["id"])] = f
+    return {"id": str(f.get("id")), "name": f.get("name"), "brand": f.get("brand"), "kcal100": _kcal(f.get("nutrients")),
+            "servings": [s for s in f.get("servings") or [] if isinstance(s, dict)]}
+
+
+async def _ref(tipo: str, ref_id: str) -> dict:
+    """A food, saved dish or supplement as the draft keeps it."""
+    if tipo == "suplemento":
+        data = await _on("GET", f"/api/v1/supplements/{ref_id}")
+        s = data.get("supplement") if isinstance(data, dict) and "supplement" in data else data
+        n = _supp_nutrients(s)
+        return {"id": str(s["id"]), "name": s.get("name"), "brand": s.get("brand"),
+                "dose_g": _num(s.get("servingWeightG")) or None, "dose": _serving(s), "kcal_dose": n.get("energy"),
+                "macro": any(n.get(c, 0) >= 1 for c in ("protein", "carbohydrate", "fat", "fibre"))}
+    if tipo == "prato":
+        data = await _on("GET", f"/api/v1/recipes/{ref_id}")
+        r = data.get("recipe") if isinstance(data, dict) and "recipe" in data else data
+        weight, kcal = _recipe_weight(r), _kcal((r.get("nutrition") or {}).get("total"))
+        return {"id": str(r["id"]), "name": r.get("name"), "kcal100": kcal * 100 / weight if kcal is not None and weight else None,
+                "servings": [{"label": "1 porção", "quantity": weight, "unit": "g"}] if weight else []}
+    return _food_ref(await _food(ref_id))
+
+
+async def _from_history(name: str, today: date) -> dict | None:
+    """The food, dish or supplement the person logged under this name in the last weeks, the most
+    used one: a name of their own ("Farofa de Ovo", "Leite desnatado") finds it without asking."""
+    want = [w for w in L.words(name) if w not in L.STOP]
+    if not want:
+        return None
+    counts: dict[tuple[str, str], int] = {}
+
+    def fits(full: str) -> bool:
+        return bool(_match(name, {"name": full})[0]) and len(_words(full)) <= len(want) + 4
+
+    for n in range(HISTORY_DAYS):
+        try:
+            d = await _diary_day(today - timedelta(days=n))
+        except (HealthError, httpx.HTTPError):
+            continue
+        rows = [e for m in d.get("meals") or [] for e in m.get("entries") or []] + ((d.get("drinks") or {}).get("entries") or [])
+        for e in rows:
+            if fits(str(e.get("name") or "")):
+                k = ("prato", str(e["recipeId"])) if e.get("recipeId") else ("alimento", str(e.get("foodId")))
+                counts[k] = counts.get(k, 0) + 1
+        for i in d.get("supplementIntakes") or []:
+            if i.get("supplementId") and fits(str((i.get("snapshot") or {}).get("name") or "")):
+                k = ("suplemento", str(i["supplementId"]))
+                counts[k] = counts.get(k, 0) + 1
+    if not counts:
+        return None
+    (tipo, ref_id), _ = max(counts.items(), key=lambda t: t[1])
+    return {"tipo": tipo, "id": ref_id}
+
+
+async def _food_twin(s: dict) -> dict | None:
+    """The food made from a supplement's label (whey, BT Nit): one the person created, same name."""
+    foods, _ = await catalogue(str(s.get("name") or ""))
+    own = [f for f in foods if (f.get("createdBy") or f.get("source") == "user") and _match(str(s.get("name")), f)[0]]
+    return _food_ref(own[0]) if own else None
+
+
+def _cooked_first(term: str, foods: list[dict]) -> list[dict]:
+    raw_ok = bool(re.search(r"\b(raw|cru|crua|dry|seco|seca)\b", L.plain(term)))
+
+    def rank(t: tuple[int, dict]) -> tuple:
+        k, f = t
+        name = str(f.get("name") or "")
+        raw = bool(RAW.search(name)) and bool(GRAIN.search(name) or MEAT.search(name)) and not raw_ok
+        m = _match(term, f)
+        return (m[0], not raw, m[1:], -k)
+
+    return [f for _, f in sorted(enumerate(foods), key=rank, reverse=True)]
+
+
+async def _resolve_name(nome: str, busca: str | None, today: date) -> dict:
+    """How a name the person said becomes something to log: their aliases, their diary of the last
+    weeks, their own supplements, then the catalogue and Open Food Facts. Known items ('pronto') are
+    saved without asking; a first time always asks (Gabriel, 2026-12-09), with up to 3 options.
+    A supplement with at least 1 g of protein, carbs, fat or fibre a serving goes as a food in a
+    meal (Lanches by default); one without goes to Suplementos."""
+    a = L.aliases().get(L.key(nome))
+    if a and a.get("id"):
+        try:
+            return {"estado": "pronto", "tipo": a["tipo"], "ref": await _ref(a["tipo"], a["id"]), "conhecido": True,
+                    "lanche": bool(a.get("lanche")), "porcao_alias": a.get("porcao")}
+        except (HealthError, httpx.HTTPError):
+            pass    # removed since: found again below
+    supp = None
+    h = await _from_history(nome, today)
+    if h and h["tipo"] != "suplemento":
+        return {"estado": "pronto", "tipo": h["tipo"], "ref": await _ref(h["tipo"], h["id"]), "conhecido": True}
+    if h:
+        supp = await _ref("suplemento", h["id"])
+    else:
+        mine = [s for s in await supplements_for(nome) if s.get("ownerId") and _match(nome, s)[0]]
+        if mine:
+            supp = await _ref("suplemento", str(mine[0]["id"]))
+    if supp:
+        if not supp["macro"]:
+            return {"estado": "pronto", "tipo": "suplemento", "ref": supp, "conhecido": True}
+        twin = await _food_twin({"name": supp["name"]})
+        if twin:
+            return {"estado": "pronto", "tipo": "alimento", "ref": twin, "conhecido": True, "lanche": True}
+        return {"estado": "rotulo", "tipo": "alimento",
+                "motivo": f"o suplemento {supp['name']} tem proteína, carboidrato, gordura ou fibra, então entra como "
+                          "alimento numa refeição, e ainda não existe como alimento"}
+    term = (busca or nome).strip()
+    foods, every = await catalogue(term)
+    if not every:
+        off, _ = await search_off(term)
+        foods = off + foods
+    foods = _cooked_first(term, foods)[:3]
+    if foods:
+        return {"estado": "escolher", "tipo": "alimento", "opcoes": [_food_ref(f) for f in foods]}
+    return {"estado": "rotulo", "tipo": "alimento"}
+
+
+def _apply(it: dict, res: dict) -> None:
+    for k in ("tipo", "ref", "opcoes", "lanche", "porcao_alias", "motivo"):
+        it.pop(k, None)
+        if res.get(k) is not None:
+            it[k] = res[k]
+    it["estado"] = res["estado"]
+
+
+def _amount(it: dict) -> None:
+    """Grams (or doses) from what the person said, or the usual portion with a note of it (rules 7
+    and 18: "metade de uma linguiça" is half the catalogue's link); 'gramas' when there is none."""
+    ref = it.get("ref") or {}
+    count, unit, grams = L.parse_amount(it.get("porcao"))
+    grams = _num(it.get("gramas_ditas")) or grams
+    it.pop("usada", None)
+    if it.get("tipo") == "suplemento":
+        dose = _num(ref.get("dose_g"))
+        if grams and dose:
+            it["porcoes"] = round(grams / dose, 3)
+        elif count:
+            it["porcoes"] = count
+            it["usada"] = f"{L.fmt(count)} × {ref.get('dose')}"
+        else:
+            it["porcoes"] = 1
+            it["usada"] = f"1 dose = {ref.get('dose')}"
+        it["gramas"] = round(it["porcoes"] * dose, 1) if dose else None
+        it["kcal"] = (ref.get("kcal_dose") or 0) * it["porcoes"]
+        return
+    if grams:
+        it["gramas"] = round(grams, 1)
+    else:
+        alias = it.get("porcao_alias") or {}
+        serving = L.serving_for(ref.get("servings") or [], unit)
+        if alias.get("g") and unit in (None, "unit", alias.get("unidade")):
+            each, one = float(alias["g"]), re.sub(r"^1\s+", "", alias.get("nome") or "porção")
+        elif serving:  # "3 links" of 60 g: 20 g a "gomo"
+            each, one = L.per_unit(serving), L.portion_name(serving.get("label"), one=True)
+        elif unit in L.HOUSEHOLD_G:
+            each, one = float(L.HOUSEHOLD_G[unit]), {"tbsp": "colher de sopa", "tsp": "colher de chá", "cup": "xícara",
+                                                      "glass": "copo", "can": "lata", "ladle": "concha"}[unit]
+        else:
+            it["gramas"] = None
+            return
+        n = count if count is not None else 1.0
+        it["gramas"] = round(n * each, 1)
+        name = f"1 {one}"
+        if count is None:
+            it["usada"] = f"porção padrão: {name} = {L.fmt(each)} g"
+        elif n == 1:
+            it["usada"] = f"{name} = {L.fmt(each)} g"
+        elif n == 0.5:
+            it["usada"] = f"metade de {one} de {L.fmt(each)} g"
+        else:
+            it["usada"] = f"{L.fmt(n)} × {one} de {L.fmt(each)} g"
+    kcal100 = ref.get("kcal100")
+    it["kcal"] = kcal100 * it["gramas"] / 100 if kcal100 is not None and it.get("gramas") else None
+
+
+def _place(it: dict) -> None:
+    """Meal, day and time: the meal said (macro supplements: Lanches when none was), the day said
+    or today (before 04:00, a meal is yesterday's), the time said or the message's (rule 8)."""
+    if it.get("tipo") == "suplemento":
+        it["slot"] = None
+    else:
+        it["slot"] = it.get("slot_dito") or ("snacks" if it.get("lanche") else None)
+    sent = datetime.fromisoformat(it["msg_time"])
+    day = date.fromisoformat(it["dia"]) if it.get("dia") else L.meal_day(it["slot"], sent, False)
+    it["day"] = day.isoformat()
+    it["at"] = it.get("hora") or L.time_for(it["slot"], sent, day)
+
+
+def _settle(it: dict, photo_open: bool) -> None:
+    """The next state of an item whose product is known: what it still lacks, or ready to save."""
+    if it.get("estado") not in ("pronto", "confirmar"):
+        return
+    _amount(it)
+    _place(it)
+    if it.get("tipo") != "suplemento" and not it.get("gramas"):
+        it["estado"] = "gramas"
+    elif photo_open and it.get("origem") == "foto":
+        it["estado"] = "confirmar"
+    elif it.get("tipo") != "suplemento" and not it.get("slot"):
+        it["estado"] = "refeicao"
+    else:
+        it["estado"] = "pronto"
+
+
+def _repeat_of(draft: dict, it: dict, said: str | None) -> bool:
+    """The same product and amount saved moments ago: by the same message (a call made twice), or by
+    another one that doesn't name it now (the model sending a list again on a "sim"). A second
+    serving the person tells is always a new record, without a question (rule 3)."""
+    ref = (it.get("ref") or {}).get("id")
+    same = [o for o in draft["itens"] if o is not it and o.get("estado") == "salvo" and (o.get("ref") or {}).get("id") == ref
+            and o.get("day") == it.get("day") and o.get("gramas") == it.get("gramas")
+            and o.get("porcoes") == it.get("porcoes") and time.time() - float(o.get("salvo_em") or 0) < L.REPEAT_WINDOW_S]
+    if not same:
+        return False
+    return any(o.get("turn") == it.get("turn") for o in same) or not L.mentions(said, it["nome"])
+
+
+async def _save_item(it: dict) -> str | None:
+    """Saves one ready item: a diary entry or a supplement dose. Returns what went wrong, or None."""
+    note = f"às {it['at']}" if it.get("at") else None
+    try:
+        if it["tipo"] == "suplemento":
+            body = {"date": it["day"], "supplementId": it["ref"]["id"], "servings": round(float(it["porcoes"]), 3)}
+            if it.get("at"):
+                body |= {"takenAt": _taken_at(date.fromisoformat(it["day"]), it["at"]), "notes": note}
+            r = await _on("POST", "/api/v1/intakes", body=body)
+            row = r.get("intake") if isinstance(r, dict) and "intake" in r else r
+            it["intake"] = str(row.get("id"))
+        else:
+            body = {"date": it["day"], "mealSlot": it["slot"], "amount": round(float(it["gramas"]), 1), "unit": "g",
+                    "note": note}
+            body |= ({"sourceKind": "recipe", "recipeId": it["ref"]["id"]} if it["tipo"] == "prato"
+                     else {"sourceKind": "search", "foodId": it["ref"]["id"]})
+            if it.get("analise") and not it.get("corrigido"):
+                body |= {"estimated": True, "aiAnalysisId": it["analise"]}
+            r = await _on("POST", "/api/v1/diary/entries", body=body)
+            row = r.get("entry") if isinstance(r, dict) and "entry" in r else r
+            it["entry"] = str(row.get("id"))
+    except (HealthError, httpx.HTTPError) as e:
+        return f"{it['nome']}: {e}"
+    kcal = _kcal((row or {}).get("nutrients")) if isinstance(row, dict) else None
+    if kcal is not None:
+        it["kcal"] = kcal
+    it["estado"], it["salvo_em"] = "salvo", time.time()
+    _DAYS.pop(it["day"], None)
+    return None
+
+
+async def _unsave(it: dict) -> str | None:
+    try:
+        if it.get("intake"):
+            await _on("DELETE", f"/api/v1/intakes/{it['intake']}")
+        elif it.get("entry"):
+            await _on("DELETE", f"/api/v1/diary/entries/{it['entry']}")
+    except HealthError as e:
+        if "404" not in str(e):
+            return f"{it['nome']}: {e}"
+    except httpx.HTTPError as e:
+        return f"{it['nome']}: {e.__class__.__name__}"
+    it.pop("entry", None)
+    it.pop("intake", None)
+    _DAYS.pop(str(it.get("day")), None)
+    return None
+
+
+async def _verify(items: list[dict]) -> list[str]:
+    """Reads each day again: the names of saved items that aren't there (the check of 2026-12-08)."""
+    missing = []
+    for day in sorted({i["day"] for i in items}):
+        try:
+            d = await _diary_day(date.fromisoformat(day), fresh=True)
+        except (HealthError, httpx.HTTPError):
+            return []
+        ids = {str(e.get("id")) for m in d.get("meals") or [] for e in m.get("entries") or []}
+        ids |= {str(e.get("id")) for e in (d.get("drinks") or {}).get("entries") or []}
+        ids |= {str(i.get("id")) for i in d.get("supplementIntakes") or []}
+        missing += [i["nome"] for i in items if i["day"] == day and (i.get("entry") or i.get("intake")) not in ids]
+    return missing
+
+
+async def _save_ready(draft: dict, lote: int, said: str | None) -> list[str]:
+    """Saves every ready item into batch `lote`; returns the problems to tell."""
+    problems, saved = [], []
+    for it in draft["itens"]:
+        if it.get("estado") != "pronto":
+            continue
+        if _repeat_of(draft, it, said):
+            it["estado"], it["lote_pedido"] = "repetido", lote
+            continue
+        error = await _save_item(it)
+        if error:
+            problems.append(f"Não consegui salvar {error}.")
+            it["estado"] = "erro"
+            continue
+        it["lote"] = lote
+        saved.append(it)
+    if saved:
+        draft["lotes"].append({"n": lote, "at": time.time()})
+        missing = await _verify(saved)
+        if missing:
+            problems.append("⚠️ Depois de salvar, não encontrei no diário: " + ", ".join(missing) + ". Confira no app.")
+    return problems
+
+
+def _next_lote(draft: dict) -> int:
+    return max([int(b.get("n") or 0) for b in draft.get("lotes") or []]
+               + [int(i.get("lote") or i.get("lote_pedido") or 0) for i in draft.get("itens") or []] + [0]) + 1
+
+
+def _target(draft: dict, raw: dict) -> dict | None:
+    """The draft item a correction is about: by its number, else by a name it shares words with."""
+    live = [i for i in draft["itens"] if i.get("estado") not in ("desfeito", "removido", "repetido")]
+    n = raw.get("numero")
+    if n is not None and str(n).strip().isdigit():
+        same = [i for i in live if int(i.get("n") or 0) == int(str(n).strip())]
+        waiting = [i for i in same if i.get("estado") in L.OPEN]
+        return (waiting or same)[-1] if same else None
+    want = set(L.key(raw.get("nome")).split())
+    if not want:
+        return None
+    best = [(len((want & set(L.key(i["nome"]).split())) | (want & set(L.key((i.get("ref") or {}).get("name")).split()))), i)
+            for i in live]
+    best = [b for b in best if b[0]]
+    return max(best, key=lambda b: b[0])[1] if best else None
+
+
+def _new_item(draft: dict, raw: dict, now: datetime, turn: str, slot: str | None, dia: str | None,
+              hora: str | None, origem: str = "texto") -> dict:
+    return {"n": L.next_number(draft), "nome": str(raw.get("nome") or "").strip()[:80], "busca": raw.get("busca"),
+            "porcao": raw.get("porcao"), "gramas_ditas": _num(raw.get("gramas")) or None, "origem": origem,
+            "turn": turn, "msg_time": now.isoformat(), "slot_dito": slot, "dia": dia, "hora": hora}
+
+
+LANCAR_NOTE = ("Saved items are in the diary. When the person answers an open question (a number, a meal, a yes), "
+               "call diario(acao='responder'); to change an item, diario(acao='corrigir', itens=[{numero, ...}]). "
+               "Never call lancar again for these items.")
+
+
+def _stop_repeats(args: dict, result: str) -> str:
+    """The same call failing the same way a second time in this conversation becomes a stop: ask the
+    person (rule 15; 2026-12-10, criar_alimento failed 12 times in 45 s on a missing serving)."""
+    session = _turn()[0]
+    sig = hashlib.sha1(json.dumps([session, args], sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+    if not result.startswith(FAIL_MARKS):
+        _FAILED.pop(sig, None)
+        return result
+    count, at = _FAILED.get(sig, (0, 0.0))
+    count = count + 1 if time.time() - at < 600 else 1
+    _FAILED[sig] = (count, time.time())
+    if count < 2:
+        return result
+    return ("PARE: this exact call already failed the same way. Don't call it again: ask the person, in one short "
+            "question in Portuguese, for what is missing. The error was: " + result.splitlines()[0][:300])
+
+
+def _answer(draft: dict, session: str, turn: str, sig: str, result: str) -> str:
+    """Keeps the draft with this call's answer (the same call again in this message gets it back)."""
+    draft["ultimo"], draft["resposta"] = f"{turn}:{sig}", result
+    L.save(draft)
+    try:    # an older preview of 'adicionar' no longer waits: the draft's question does
+        pending_file(session).unlink(missing_ok=True)
+    except OSError:
+        pass
+    return result
+
+async def photo_draft(tool: "_HealthTool", analysis: dict, refeicao: str | None, data: str | None,
+                  path: str) -> str:
+    """The foods openNutrition saw on a photo as draft items waiting for one yes: separate items,
+    never one dish (2026-12-10: a lunch became "Almoço 2026-12-09", 638 kcal, and three of its
+    foods were left out)."""
+    session, turn = _turn()
+    now = tool.now()
+    draft = L.load(session)
+    slots = await _meal_slots()
+    slot = meal_id(refeicao, slots) if refeicao else None
+    if draft.get("foto_caminho") == path and any(i.get("estado") == "confirmar" for i in draft["itens"]):
+        return L.ready(L.render(draft, None, now.date()), LANCAR_NOTE)    # the same photo again
+    for it in draft["itens"]:    # an older photo nobody confirmed
+        if it.get("estado") == "confirmar":
+            it["estado"] = "removido"
+    draft["foto_aguarda"], draft["foto_caminho"] = str(analysis.get("id")), path
+    dia = tool.day(data).isoformat() if data else None
+    known = L.aliases()
+    for c in (analysis.get("result") or {}).get("candidates") or []:
+        name = str(c.get("label") or c.get("name") or "").strip()
+        if not name:
+            continue
+        it = _new_item(draft, {"nome": name, "gramas": c.get("estimatedGrams")}, now, turn, slot, dia, None,
+                       origem="foto")
+        it["analise"] = str(analysis.get("id"))
+        a = known.get(L.key(name)) or known.get(L.key(c.get("name")))
+        ref = None
+        if a:
+            try:
+                ref, it["tipo"] = await _ref(a["tipo"], a["id"]), a["tipo"]
+            except (HealthError, httpx.HTTPError):
+                ref = None
+        if ref is None:
+            matches = _cooked_first(str(c.get("name") or name), [m for m in c.get("matches") or [] if isinstance(m, dict)])
+            if not matches:
+                try:
+                    matches = _cooked_first(str(c.get("name") or name), (await catalogue(str(c.get("name") or name)))[0])
+                except (HealthError, httpx.HTTPError):
+                    matches = []
+            ref = _food_ref(matches[0]) if matches else None
+            it["tipo"] = "alimento"
+        if ref:
+            it["ref"] = ref
+        it["estado"] = "confirmar"
+        draft["itens"].append(it)
+        if ref:
+            _settle(it, True)
+        else:
+            it["gramas"] = it.get("gramas_ditas")
+    text = L.render(draft, None, now.date())
+    sig = hashlib.sha1(f"foto:{analysis.get('id')}".encode()).hexdigest()[:12]
+    return _answer(draft, session, turn, sig, L.ready(text, (
+        "Nothing is saved yet. The person corrects items by number (call diario(acao='corrigir', itens=[{numero, "
+        "nome/gramas/porcao, or remover: true}]), new foods without numero) or says yes (diario(acao='responder')).")))
+
+
 class DiaryTool(_HealthTool):
     @classmethod
     def enabled(cls, ctx: Any) -> bool:
@@ -1623,53 +2107,52 @@ class DiaryTool(_HealthTool):
 
     @property
     def description(self) -> str:
-        return ("The person's food diary in openNutrition: foods, saved dishes and supplements. acao='buscar' searches "
-                "the catalogue (English names work best for foods: 'rice white cooked', 'chicken breast breaded "
-                "fried', 'candies milk chocolate' for a chocolate bar), the dishes saved before and the supplements "
-                "(also by Portuguese name: 'creatina', 'whey'); for a packaged product put the brand in termo "
-                "('Milka ao leite'): when nothing in the catalogue has all the words it searches Open Food Facts, "
-                "whose products come with their label's values. "
-                "acao='calcular' adds up itens (alimento_id + gramas) per item and in total, saving nothing: use it "
-                "for a dish that isn't in the catalogue (a restaurant or delivery meal), built from its parts. "
-                "acao='adicionar' saves, all in one call: itens with alimento_id (the 8-character id in brackets, from "
-                "a search or from refeicao_foto) and gramas, or porcoes for a supplement or a saved dish; analise_id "
-                "when they come from refeicao_foto; prato (a name) to save the foods as one dish, marked as an "
-                "estimate, that 'buscar' finds next time. The first 'adicionar' only shows what would be saved, with "
-                "the app's kcal: show it to the person and wait; it saves when called again with the same list after "
-                "their yes, in their next message. If it answers that nothing was saved, fix the item it names and "
-                "send the list again; if it says some were saved, never send those again. One date per call: doses taken "
-                "on two days are two calls. The preview also shows what is already in that meal and that day: "
-                "compare before saving. After saving, the tool reads the diary again and says whether every item "
-                "is there; repeat that check to the person. When the person says the time they ate or took it ('às "
-                "15h', 'no café às 7'), give hora: it is saved with each item, and the same food at "
-                "another time is another serving, kept apart from the first. If the preview shows the same or a "
-                "similar item on that day already and the person says they had it again, ask what time each was "
-                "and send hora. acao='ver' shows a day's entries and supplements with their ids, and the times "
-                "given. acao='apagar' removes them by id, also only after the person's yes to exactly that. "
-                "Never log a different product in place of the one the person named, not even as a placeholder. "
-                "acao='criar_suplemento' adds a supplement that isn't in openNutrition, from its label: the numbers "
-                "of the nutrition table in the photo the person sent, or that they typed, per serving; never from "
-                "memory or the web. It shows a preview first and creates it after their yes. "
-                "acao='criar_alimento' does the same for a packaged food that isn't in the catalogue nor in Open Food "
-                "Facts (a yogurt, a granola): rotulo with the label's rows, its serving, and valores_por: the "
-                "column you copied ('100 g' or 'porção').")
+        return ("The person's food diary in openNutrition. To log what the person ate or took, call acao='lancar' "
+                "with every item of their message in one call: itens=[{nome: the name as they said it, in "
+                "Portuguese ('contrafilé', 'whey', 'banana prata'); gramas when they said grams, or porcao with "
+                "their words for the amount ('metade', '1 colher de sopa', '2 unidades'); busca: optional English "
+                "catalogue words for a food you think is new ('beef strip steak grilled')}], refeicao when they "
+                "said the meal (for all items, or per item), data (YYYY-MM-DD) only when it isn't today, hora only "
+                "when they said the time. Never ids, never search first. The tool finds each product (their own "
+                "names first), sends supplements to the meal or to Suplementos by its rules, saves what it knows "
+                "and asks one question for the rest; its result is the reply, which reaches the person by itself. "
+                "When the person answers that question (a number, a meal, 'sim'), call acao='responder'. To change "
+                "items, after a photo or a save, call acao='corrigir' with itens=[{numero: the item's number in the "
+                "list, and nome, gramas, porcao or refeicao with the new value, or remover: true}]; an item without "
+                "numero is added. acao='desfazer' undoes the last batch, only when the person asks. "
+                "Other actions: 'buscar' searches the catalogue; 'calcular' adds up itens (alimento_id + gramas) "
+                "without saving; 'ver' shows a day with ids; 'apagar' removes ids from 'ver', only when the person "
+                "asked to remove them, after their yes; 'adicionar' saves by id (alimento_id from a search) and, "
+                "with prato, saves a restaurant or delivery dish the person named as one estimated dish (never a "
+                "meal or a photo of a plate: those are separate items); 'criar_alimento' and 'criar_suplemento' "
+                "create a product from its label photo: rotulo with the rows as printed, the serving, and "
+                "valores_por ('100 g' or 'porção'). Each shows a preview first and acts after the person's yes.")
 
     @property
     def parameters(self) -> dict[str, Any]:
         return {"type": "object", "properties": {
-            "acao": {"type": "string", "enum": ["buscar", "calcular", "adicionar", "ver", "apagar", "criar_suplemento",
-                                                   "criar_alimento"]},
+            "acao": {"type": "string", "enum": ["lancar", "responder", "corrigir", "desfazer", "buscar", "calcular",
+                                                   "adicionar", "ver", "apagar", "criar_suplemento", "criar_alimento"]},
             "termo": {"type": "string", "description": "for 'buscar'"},
             "data": {"type": "string", "description": "YYYY-MM-DD; default today"},
             "refeicao": {"type": "string", "description": "the meal, as the person says it or its id: café da manhã "
                          "(breakfast), almoço (lunch), janta/jantar (dinner), any lanche (snacks: lanche da manhã, da "
                          "tarde, pré/pós-treino), bebidas (drinks). Not needed when only supplements are added"},
-            "itens": {"type": "array", "description": "for 'calcular' and 'adicionar'", "items": {"type": "object", "properties": {
-                "alimento_id": {"type": "string"}, "gramas": {"type": "number"},
-                "porcoes": {"type": "number", "description": "for a supplement or a saved dish: servings, instead of gramas"},
-                "repetir": {"type": "boolean", "description": "for 'adicionar': true only when the preview said this "
-                            "item is already in the meal and the person said they really had another one"}},
-                "required": ["alimento_id"]}},
+            "itens": {"type": "array", "description": "for 'lancar' and 'corrigir' (nome, gramas, porcao...), and "
+                      "for 'calcular' and 'adicionar' (alimento_id + gramas)", "items": {"type": "object", "properties": {
+                "nome": {"type": "string", "description": "lancar/corrigir: the name as the person said it"},
+                "gramas": {"type": "number"},
+                "porcao": {"type": "string", "description": "lancar/corrigir: the amount in the person's words when "
+                           "it isn't grams ('metade', '1 colher de sopa', '2 unidades', '1 scoop')"},
+                "busca": {"type": "string", "description": "lancar: optional English catalogue words for a new food"},
+                "refeicao": {"type": "string", "description": "lancar/corrigir: this item's meal, when it differs"},
+                "numero": {"type": "integer", "description": "corrigir: the item's number in the list shown"},
+                "remover": {"type": "boolean", "description": "corrigir: true to take the item out"},
+                "alimento_id": {"type": "string", "description": "calcular/adicionar: an id from a search"},
+                "porcoes": {"type": "number", "description": "adicionar: servings of a supplement or a saved dish"},
+                "repetir": {"type": "boolean", "description": "adicionar: true only when the preview said this "
+                            "item is already in the meal and the person said they really had another one"}}}},
+            "texto": {"type": "string", "description": "for 'responder': the person's answer (optional)"},
             "analise_id": {"type": "string", "description": "for 'adicionar', when the foods come from refeicao_foto"},
             "prato": {"type": "string", "description": "for 'adicionar': save the foods as one dish with this name "
                       "(e.g. 'PF médio Cumbuca, frango crocante'); the same name again updates that dish"},
@@ -1702,16 +2185,31 @@ class DiaryTool(_HealthTool):
     async def execute(self, acao: str, termo: str | None = None, data: str | None = None,
                       refeicao: str | None = None, itens: list | None = None, analise_id: str | None = None,
                       ids: list | None = None, prato: str | None = None, nota: str | None = None,
-                      rotulo: dict | None = None, hora: str | None = None, **kwargs: Any) -> str:
+                      rotulo: dict | None = None, hora: str | None = None, texto: str | None = None,
+                      **kwargs: Any) -> str:
         args = {k: v for k, v in {"acao": acao, "data": data, "refeicao": refeicao, "itens": itens,
                                   "analise_id": analise_id, "ids": ids, "prato": prato, "nota": nota,
                                   "hora": hora, "rotulo": rotulo}.items() if v not in (None, "", [])}
-        result = await self.run(acao, termo, data, refeicao, itens, analise_id, ids, prato, nota, rotulo, hora)
+        try:
+            if acao == "lancar":
+                result = await self.lancar(itens, refeicao, data, hora)
+            elif acao == "responder":
+                result = await self.responder(texto)
+            elif acao == "corrigir":
+                result = await self.corrigir(itens, refeicao, data, hora)
+            elif acao == "desfazer":
+                result = await self.desfazer()
+            else:
+                result = await self.run(acao, termo, data, refeicao, itens, analise_id, ids, prato, nota, rotulo, hora)
+        except HealthError as e:
+            result = f"Couldn't do it: {e}."
+        except httpx.HTTPError as e:
+            result = f"Couldn't reach openNutrition: {e.__class__.__name__}."
         if result.startswith(PREVIEW_MARKS):
             _remember_preview(args, result)
         elif result.startswith(DONE_MARKS):
             _remember_preview(None, result)
-        return result
+        return _stop_repeats({**args, "termo": termo, "texto": texto}, result)
 
     async def run(self, acao: str, termo: str | None, data: str | None, refeicao: str | None, itens: list | None,
                   analise_id: str | None, ids: list | None, prato: str | None, nota: str | None,
@@ -1731,8 +2229,8 @@ class DiaryTool(_HealthTool):
             if acao == "apagar":
                 return await self.remove(ids)
             if acao != "adicionar":
-                return ("acao must be 'buscar', 'calcular', 'adicionar', 'ver', 'apagar', 'criar_suplemento' or "
-                        "'criar_alimento'.")
+                return ("acao must be 'lancar', 'responder', 'corrigir', 'desfazer', 'buscar', 'calcular', "
+                        "'adicionar', 'ver', 'apagar', 'criar_suplemento' or 'criar_alimento'.")
             at, problem = parse_time(hora)
             if problem:
                 return "Nothing saved: " + problem
@@ -1741,6 +2239,247 @@ class DiaryTool(_HealthTool):
             return f"Couldn't do it: {e}."
         except httpx.HTTPError as e:
             return f"Couldn't reach openNutrition: {e.__class__.__name__}."
+
+    # ------------------------------------------------------------ by name (PIPA-51)
+
+    async def lancar(self, itens: list | None, refeicao: str | None, data: str | None, hora: str | None) -> str:
+        session, turn = _turn()
+        said, now = _person_said(), self.now()
+        draft = L.load(session)
+        sig = hashlib.sha1(json.dumps([itens, refeicao, data, hora], sort_keys=True, ensure_ascii=False,
+                                      default=str).encode()).hexdigest()[:12]
+        if turn and draft.get("ultimo") == f"{turn}:{sig}" and draft.get("resposta"):
+            return draft["resposta"]    # the same call again in this message: never saved twice
+        if not itens or not all(isinstance(i, dict) and str(i.get("nome") or "").strip() for i in itens):
+            return ("Each item needs nome, the name as the person said it, and gramas or porcao when they said "
+                    "the amount: itens=[{nome: 'arroz branco', gramas: 100}, {nome: 'whey', porcao: '1 scoop'}].")
+        at, problem = parse_time(hora)
+        if problem:
+            return "Nothing saved: " + problem
+        slots = await _meal_slots()
+        slot = meal_id(refeicao, slots) if refeicao else None
+        if refeicao and not slot:
+            return (f"Nothing saved: refeicao '{refeicao}' isn't a meal. Use café da manhã, almoço, jantar, lanche "
+                    "or bebidas, or leave it out when the person didn't say it.")
+        dia = self.day(data).isoformat() if data else None
+        lote = _next_lote(draft)
+        for raw in itens:
+            own = meal_id(raw.get("refeicao"), slots) if raw.get("refeicao") else None
+            it = _new_item(draft, raw, now, turn, own or slot, dia, at)
+            draft["itens"].append(it)
+            _apply(it, await _resolve_name(it["nome"], it.get("busca"), now.date()))
+            if it["estado"] == "escolher" and it.get("gramas_ditas"):
+                it["gramas"] = it["gramas_ditas"]
+            _settle(it, bool(draft.get("foto_aguarda")))
+        problems = await _save_ready(draft, lote, said)
+        text = L.render(draft, lote, now.date(), extra=problems)
+        return _answer(draft, session, turn, sig, L.ready(text, LANCAR_NOTE))
+
+    async def responder(self, texto: str | None) -> str:
+        session, turn = _turn()
+        said, now = _person_said() or texto or "", self.now()
+        draft = L.load(session)
+        if L.answer_kind(said) == "undo":
+            return await self.desfazer()
+        waiting = [i for i in draft["itens"] if i.get("estado") in L.OPEN]
+        if not waiting:
+            return ("Nothing in the diary waits for an answer in this conversation. If the person wants to log "
+                    "something, call diario(acao='lancar'); otherwise answer them.")
+        sig = hashlib.sha1(f"responder:{said}".encode()).hexdigest()[:12]
+        if turn and draft.get("ultimo") == f"{turn}:{sig}" and draft.get("resposta"):
+            return draft["resposta"]
+        lote = _next_lote(draft)
+        nums, slot = L.numbers(said), L.meal_in(said)
+        yes = L.is_yes(said) or L.says_save(said)
+        changed = False
+
+        def pick(it: dict, k: int) -> bool:
+            options = it.get("opcoes") or []
+            if not 1 <= k <= len(options):
+                return False
+            it["ref"], it["tipo"], it["estado"] = options[k - 1], "alimento", "pronto"
+            it.pop("opcoes", None)
+            L.learn(it["nome"], it["ref"], "alimento")
+            return True
+
+        choose = L.newest_first([i for i in waiting if i["estado"] == "escolher"])
+        text = L.plain(said)
+        by_name = False
+        for it in choose:    # "arroz 2, feijão 1"
+            head = (L.key(it["nome"]).split() or [""])[0]
+            m = re.search(rf"\b{re.escape(head[:4])}\w*\D{{0,15}}?\b(\d{{1,2}})\b", text) if len(head) >= 3 else None
+            if m and pick(it, int(m[1])):
+                by_name = changed = True
+        if not by_name:
+            left = [i for i in choose if i["estado"] == "escolher"]
+            if nums and left:
+                for it, k in zip(left, nums):
+                    changed |= pick(it, k)
+                nums = nums[len(left):]
+            elif yes and left:
+                for it in left:
+                    changed |= pick(it, 1)
+        photo = [i for i in draft["itens"] if i.get("estado") == "confirmar"]
+        meal_waits = [i for i in waiting if i["estado"] == "refeicao"] + photo
+        if not slot and nums and meal_waits and not choose and 1 <= nums[0] <= 4:
+            slot = L.MEAL_ORDER[nums[0] - 1]
+        if slot:
+            for it in meal_waits:
+                if it["estado"] == "refeicao" or not it.get("slot_dito"):
+                    it["slot_dito"] = slot
+                    if it["estado"] == "refeicao":
+                        it["estado"] = "pronto"
+                    changed = True
+        grams = L.parse_amount(said)[2]
+        gram_waits = [i for i in waiting if i["estado"] == "gramas"]
+        if grams and len(gram_waits) == 1:
+            gram_waits[0]["gramas_ditas"], gram_waits[0]["estado"] = grams, "pronto"
+            changed = True
+        if photo and yes:
+            draft.pop("foto_aguarda", None)
+            for it in photo:
+                it["estado"] = "pronto" if it.get("ref") else "escolher" if it.get("opcoes") else "rotulo"
+            changed = True
+        for it in draft["itens"]:
+            if it.get("estado") in ("pronto", "confirmar"):
+                _settle(it, bool(draft.get("foto_aguarda")))
+        problems = await _save_ready(draft, lote, said)
+        head = "" if changed else "Ainda preciso disto:"
+        text = L.render(draft, lote, now.date(), head=head, extra=problems)
+        return _answer(draft, session, turn, sig, L.ready(text, LANCAR_NOTE))
+
+    async def corrigir(self, itens: list | None, refeicao: str | None, data: str | None, hora: str | None) -> str:
+        session, turn = _turn()
+        said, now = _person_said(), self.now()
+        draft = L.load(session)
+        if not itens and not refeicao:
+            return ("Give itens=[{numero: the item's number in the list, and what changes: nome, gramas, porcao, "
+                    "refeicao, or remover: true}] (an item without numero is added), or refeicao for the whole batch.")
+        sig = hashlib.sha1(json.dumps(["corrigir", itens, refeicao, data, hora], sort_keys=True, ensure_ascii=False,
+                                      default=str).encode()).hexdigest()[:12]
+        if turn and draft.get("ultimo") == f"{turn}:{sig}" and draft.get("resposta"):
+            return draft["resposta"]
+        slots = await _meal_slots()
+        slot = meal_id(refeicao, slots) if refeicao else None
+        at, problem = parse_time(hora)
+        if problem:
+            return "Nothing changed: " + problem
+        lote = _next_lote(draft)
+        photo_open = bool(draft.get("foto_aguarda"))
+        problems, notes, removed = [], [], []
+        touched = []
+        for raw in itens or []:
+            if not isinstance(raw, dict):
+                continue
+            it = _target(draft, raw)
+            if it is None and raw.get("numero") is not None:
+                notes.append(f"Item {raw.get('numero')} doesn't exist in the list; nothing changed for it.")
+                continue
+            if it is None:
+                if not str(raw.get("nome") or "").strip():
+                    continue
+                own = meal_id(raw.get("refeicao"), slots) if raw.get("refeicao") else None
+                photo_item = next((i for i in draft["itens"] if i.get("estado") == "confirmar"), None)
+                it = _new_item(draft, raw, now, turn, own or slot or (photo_item or {}).get("slot_dito"),
+                               (photo_item or {}).get("dia") or (self.day(data).isoformat() if data else None), at,
+                               origem="foto" if photo_open else "texto")
+                draft["itens"].append(it)
+                _apply(it, await _resolve_name(it["nome"], it.get("busca"), now.date()))
+                if it["estado"] == "escolher" and it.get("gramas_ditas"):
+                    it["gramas"] = it["gramas_ditas"]
+                touched.append(it)
+                continue
+            was_saved = it.get("estado") == "salvo"
+            if raw.get("remover") is True or str(raw.get("remover")).lower() == "true":
+                if was_saved:
+                    error = await _unsave(it)
+                    if error:
+                        problems.append(f"Não consegui apagar {error}.")
+                        continue
+                it["estado"] = "removido"
+                removed.append(it["nome"])
+                continue
+            if was_saved:
+                error = await _unsave(it)
+                if error:
+                    problems.append(f"Não consegui trocar {error}.")
+                    continue
+            new_name = str(raw.get("nome") or "").strip()
+            if new_name and L.key(new_name) != L.key(it["nome"]):
+                it["nome"], it["busca"] = new_name[:80], raw.get("busca")
+                _apply(it, await _resolve_name(it["nome"], it.get("busca"), now.date()))
+                it.pop("analise", None)
+            elif it.get("estado") in ("salvo", "erro"):
+                it["estado"] = "pronto"
+            if raw.get("gramas") or raw.get("porcao"):
+                it["gramas_ditas"], it["porcao"] = _num(raw.get("gramas")) or None, raw.get("porcao")
+                it["corrigido"] = True
+                if it["estado"] == "escolher" and it["gramas_ditas"]:
+                    it["gramas"] = it["gramas_ditas"]
+            own = meal_id(raw.get("refeicao"), slots) if raw.get("refeicao") else None
+            if own or slot:
+                it["slot_dito"] = own or slot
+            if data:
+                it["dia"] = self.day(data).isoformat()
+            if at:
+                it["hora"] = at
+            if it["estado"] == "refeicao" and it.get("slot_dito"):
+                it["estado"] = "pronto"
+            touched.append(it)
+        if not itens and slot:    # "foi no almoço": the last batch, or the photo waiting
+            last = max([int(i.get("lote") or 0) for i in draft["itens"] if i.get("estado") == "salvo"] + [0])
+            for it in draft["itens"]:
+                if it.get("estado") == "confirmar" or (last and it.get("lote") == last and it.get("estado") == "salvo"):
+                    if it.get("estado") == "salvo":
+                        error = await _unsave(it)
+                        if error:
+                            problems.append(f"Não consegui mudar {error}.")
+                            continue
+                        it["estado"] = "pronto"
+                    it["slot_dito"] = slot
+                    touched.append(it)
+        if photo_open and L.says_save(said):
+            draft.pop("foto_aguarda", None)
+            for it in draft["itens"]:
+                if it.get("estado") == "confirmar":
+                    it["estado"] = "pronto" if it.get("ref") else "rotulo"
+        for it in draft["itens"]:
+            if it.get("estado") in ("pronto", "confirmar"):
+                _settle(it, bool(draft.get("foto_aguarda")))
+        problems += await _save_ready(draft, lote, said)
+        if removed:
+            problems.insert(0, "Tirei: " + ", ".join(removed) + ".")
+        text = L.render(draft, lote, now.date(), head="Corrigido." if touched else "", extra=problems)
+        return _answer(draft, session, turn, sig, L.ready(text, " ".join(notes + [LANCAR_NOTE])))
+
+    async def desfazer(self) -> str:
+        """Removes the last batch saved by name, only when the person's message asks to undo or remove
+        (rule 12: logging never removes)."""
+        session, turn = _turn()
+        said, now = _person_said(), self.now()
+        if said is not None and not L.UNDO_ANY.search(L.plain(said)):
+            return "Nothing undone: the person didn't ask to undo or remove anything in this message."
+        draft = L.load(session)
+        recent = [b for b in draft.get("lotes") or [] if time.time() - float(b.get("at") or 0) <= L.UNDO_WINDOW_S]
+        if not recent:
+            return L.ready("Não tenho nada salvo há pouco nesta conversa para desfazer.")
+        last = recent[-1]
+        items = [i for i in draft["itens"] if i.get("lote") == last["n"] and i.get("estado") == "salvo"]
+        done, problems = [], []
+        for it in items:
+            error = await _unsave(it)
+            if error:
+                problems.append(f"Não consegui apagar {error}.")
+            else:
+                it["estado"] = "desfeito"
+                done.append(it)
+        draft["lotes"] = [b for b in draft["lotes"] if b is not last]
+        lines = (["Desfiz — apaguei do diário:"] + [f"• {i['nome']} {L.fmt(i['gramas'])} g" if i.get("gramas")
+                                                     else f"• {i['nome']}" for i in done]) if done else []
+        text = "\n".join(lines + problems) or "Nada para desfazer."
+        sig = hashlib.sha1(f"desfazer:{last['n']}".encode()).hexdigest()[:12]
+        return _answer(draft, session, turn, sig, L.ready(text))
+
 
     async def search(self, termo: str | None) -> str:
         if not termo:
@@ -1866,7 +2605,14 @@ class DiaryTool(_HealthTool):
         if unknown:
             return (f"Nothing removed: {', '.join(unknown)} isn't an id from diario(acao='ver'). "
                     "Look at the day again and use the ids in brackets.")
-        answer = _confirmed("apagar", json.dumps(sorted(set(full))))
+        key = json.dumps(sorted(set(full)))
+        waiting = _PENDING.get(f"apagar:{_turn()[0]}")
+        said = _person_said()
+        if not (waiting and waiting["key"] == key) and said is not None and not L.UNDO_ANY.search(L.plain(said)):
+            # 2026-12-10: asked to log a lunch from a photo, the model offered to remove the whole dinner
+            return ("Nothing removed: the person's message doesn't ask to remove anything, and logging never removes. "
+                    "To change an item logged by name, use diario(acao='corrigir'); to add, diario(acao='lancar').")
+        answer = _confirmed("apagar", key)
         if answer in ("again", "not-yes"):
             return _waiting(answer, "removed")
         if answer == "new":
@@ -1991,6 +2737,7 @@ class DiaryTool(_HealthTool):
             it = it if isinstance(it, dict) else {"alimento_id": it}
             again = it.get("repetir") is True or str(it.get("repetir")).lower() == "true"
             ref = _resolve(it.get("alimento_id"))
+            ref = _ENTRY_FOOD.get(ref or "", ref)
             if ref and _KIND.get(ref) == "supplement":
                 s = _SUPP[ref]
                 servings = _num(it.get("porcoes"))
@@ -2024,11 +2771,19 @@ class DiaryTool(_HealthTool):
                     + "; ".join(bad) + ". Use the 8-character ids in brackets and send the whole list again. "
                     "An id from an earlier conversation may be forgotten (PiPA restarted): search it again "
                     "with diario(acao='buscar') to get a valid one.")
+        analysis = _resolve(analise_id) if analise_id else None
+        if analise_id and not analysis:
+            return f"Nothing saved: {analise_id} isn't an analysis id from refeicao_foto."
         if prato and not foods:
             return ("Nothing saved: supplements don't go in a prato. Leave prato out." if doses
                     else "Nothing saved: prato needs the dish's foods in itens, with gramas.")
         # 2026-12-08: the model passed prato='almoço' for 16 g of chocolate, which would have saved
         # a dish called "almoço"
+        # 2026-12-10: a photo of a lunch became the dish "Almoço 2026-12-09" (638 kcal, three foods left out)
+        if prato and (re.search(r"\b(almoc|jant|cafe|lanche|refeic|ceia|merenda)\w*|\d{1,4}[-/]\d{1,2}", L.plain(prato))
+                      or analysis):
+            return ("Nothing saved: a meal is logged as separate items, never as a dish named after the meal, a date "
+                    "or a photo. Leave prato out: diario(acao='lancar') logs each food by name.")
         if prato and (len(foods) < 2 or meal_id(prato, await meal_slots())):
             return ("Nothing saved: prato is the name of a dish made of several foods (a restaurant meal, a "
                     "recipe), not of a meal or a single food. Leave prato out and send the same itens again.")
@@ -2039,9 +2794,6 @@ class DiaryTool(_HealthTool):
             if not slot:
                 names = ", ".join(meal_label(s["id"]) for s in slots) or "breakfast, lunch, dinner, snacks"
                 return f"Nothing saved: say which meal. refeicao must be one of {names}, or {meal_label(DRINKS)}."
-        analysis = _resolve(analise_id) if analise_id else None
-        if analise_id and not analysis:
-            return f"Nothing saved: {analise_id} isn't an analysis id from refeicao_foto."
 
         key = json.dumps({"day": day.isoformat(), "slot": slot, "prato": _norm(prato), "analysis": analysis, "at": at,
                           "foods": sorted((f.get("foodId") or f.get("recipeId"), f["amount"], a)
