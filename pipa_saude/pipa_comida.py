@@ -711,6 +711,10 @@ def score(item: dict, cand: dict) -> float | None:
             s += 2.0
         elif p in COOKED and "cru" in has:
             s -= 4.0
+        elif p == "refogado" and "cozido" in has:    # sautéed: nearest to boiled, far from deep-fried
+            s += 1.0
+        elif p in ("refogado", "cozido", "assado", "grelhado") and "frito" in has:
+            s -= 2.0
         elif p in COOKED and has & COOKED:
             s -= 0.7
     raw_fine = any(w in RAW_OK for w in want) or "cru" in preps
