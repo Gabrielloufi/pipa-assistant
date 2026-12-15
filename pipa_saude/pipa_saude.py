@@ -2163,7 +2163,7 @@ def _repeat_of(draft: dict, it: dict, said: str | None) -> bool:
 MORE = re.compile(r"\b(mais|outr[oa]s?|de novo|novamente|repeti\w*|segund[oa]|tambem)\b")
 
 
-async def _sent_again(draft: dict, it: dict, said: str | None, days: dict) -> bool:
+async def _sent_again(draft: dict, it: dict, said: str | None, days: dict, lote: int) -> bool:
     """A list sent again (it wasn't saved, or the person thought so): an item of it already in the diary
     with the same meal, day and grams (±1 g) and a name that is the same food isn't saved twice. One
     food told alone is a second serving, always saved (rule 3); so is anything said with 'mais'/'outro'.
@@ -2179,7 +2179,7 @@ async def _sent_again(draft: dict, it: dict, said: str | None, days: dict) -> bo
             days[day] = await _on("GET", f"/api/v1/diary/{day}")
         except HealthError:
             days[day] = {}
-    just_saved = {o.get("entry") for o in mine}
+    just_saved = {o.get("entry") for o in draft["itens"] if o.get("lote") == lote and o.get("estado") == "salvo"}
     ref = (it.get("ref") or {}).get("id")
     words = C.content(it["nome"])
     for meal in (days[day] or {}).get("meals") or []:
@@ -2265,7 +2265,7 @@ async def _save_ready(draft: dict, lote: int, said: str | None) -> list[str]:
     for it in draft["itens"]:
         if it.get("estado") != "pronto":
             continue
-        if _repeat_of(draft, it, said) or await _sent_again(draft, it, said, days):
+        if _repeat_of(draft, it, said) or await _sent_again(draft, it, said, days, lote):
             it["estado"], it["lote_pedido"] = "repetido", lote
             continue
         error = await _save_item(it)
