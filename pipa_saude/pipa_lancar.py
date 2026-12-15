@@ -22,6 +22,7 @@ UNDO_WINDOW_S = 3 * 3600        # 'desfaz' undoes the last batch saved this rece
 REPEAT_WINDOW_S = 30 * 60       # the same item again this soon, not named in the message: a repeated call
 READY = "RESPOSTA PRONTA"
 OPEN = ("confirmar", "escolher", "refeicao", "gramas", "proposto")   # states that wait for the person's answer
+CLOSED = ("desfeito", "removido", "repetido", "substituido", "descartado")   # states no answer is about
 
 MEAL_ORDER = ["breakfast", "lunch", "snacks", "dinner"]
 MEAL_PT = {"breakfast": "café da manhã", "lunch": "almoço", "dinner": "jantar", "snacks": "lanches",

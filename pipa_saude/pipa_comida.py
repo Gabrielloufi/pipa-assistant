@@ -122,7 +122,7 @@ EN_RAW = {
     "agua de coco": ["coconut water"], "azeite": ["olive oil"], "oleo": ["oil"], "maionese": ["mayonnaise"],
     "ketchup": ["ketchup", "catsup"], "mostarda": ["mustard"], "molho": ["sauce", "gravy"], "mandioca": ["cassava"],
     "aipim": ["cassava"], "macaxeira": ["cassava"], "farinha": ["flour"], "tapioca": ["tapioca"],
-    "cuscuz": ["couscous"], "polenta": ["polenta"], "inhame": ["yam", "taro"], "batata doce": ["sweet potato"],
+    "cuscuz": ["couscous"], "polenta": ["polenta"], "inhame": ["taro"], "cara": ["yam"], "batata doce": ["sweet potato"],
     "sushi": ["sushi"], "temaki": ["sushi"], "estrogonofe": ["stroganoff"], "strogonoff": ["stroganoff"],
     "panqueca": ["pancake", "crepe"], "crepe": ["crepe"], "omelete": ["omelet"], "sanduiche": ["sandwich"],
     "wrap": ["wrap"], "batata frita": ["french fries"], "pure de batata": ["mashed potato", "potato mashed", "potatoes mashed"],
@@ -146,6 +146,14 @@ def kn(text: Any) -> str:
 
 
 EN = {kn(k): v for k, v in EN_RAW.items()}
+# English words that are foods: "Fruit butter" is not butter, "Crab salad" not a salad (head-final names)
+EN_FOODS = {w for v in EN_RAW.values() for t in v for w in t.split() if len(w) >= 3} - {
+    "top", "cap", "whole", "white", "black", "red", "green", "sweet", "fresh", "dried", "plain", "mashed",
+    "ground", "double", "large", "small", "medium", "lean", "fat", "cooked", "raw", "fried", "boiled", "grilled",
+    "roasted", "baked", "steak", "with", "and", "the", "drink", "juice", "sauce", "powder", "mix", "style", "low",
+    "free", "skim", "nonfat", "instant", "regular", "light", "brown", "yellow", "dark", "hot", "cold", "iced"} | {
+    "fruit", "crab", "lobster", "tuna", "seafood", "chicken", "turkey", "egg", "ham", "apple", "cherry", "apricot",
+    "almond", "cashew", "cocoa", "chocolate", "garlic", "herb", "onion", "macaroni", "pasta", "potato", "corn"}
 PHRASES = sorted((k for k in EN if " " in k), key=lambda k: -len(k.split()))
 
 # Ready-made portions and defaults, by the food's name (plain, singular). g: one unit or the usual portion;
@@ -188,8 +196,8 @@ PORTIONS_RAW = {
     "morango": {"g": 12, "nome": "1 morango"}, "uva": {"g": 5, "nome": "1 uva"},
     "queijo": {"g": 20, "nome": "1 fatia"}, "queijo cheddar": {"g": 20, "nome": "1 fatia"}, "cheddar": {"g": 20, "nome": "1 fatia"},
     "presunto": {"g": 15, "nome": "1 fatia"}, "peito de peru": {"g": 15, "nome": "1 fatia"},
-    "bacon": {"g": 8, "nome": "1 fatia", "prep": "frito"},
-    "leite": {"g": 200, "nome": "1 copo"}, "iogurte": {"g": 170, "nome": "1 pote"}, "cafe": {"g": 50, "nome": "1 xícara"},
+    "bacon": {"g": 8, "nome": "1 fatia", "prefere": "bacon ns as to type of meat"},
+    "leite": {"g": 200, "nome": "1 copo", "kcal": (25, 100), "busca": "milk whole", "prefere": "milk whole"}, "iogurte": {"g": 170, "nome": "1 pote"}, "cafe": {"g": 50, "nome": "1 xícara"},
     "suco": {"g": 250, "nome": "1 copo"}, "suco de laranja": {"g": 250, "nome": "1 copo"},
     "agua de coco": {"g": 300, "nome": "1 copo"}, "refrigerante": {"g": 350, "nome": "1 lata"},
     "cerveja": {"g": 350, "nome": "1 lata"}, "vinho": {"g": 150, "nome": "1 taça"},
@@ -221,7 +229,8 @@ PORTIONS_RAW = {
     "quibe": {"g": 80, "nome": "1 quibe", "prep": "frito"}, "empada": {"g": 60, "nome": "1 empada"},
     "acai": {"g": 300, "nome": "1 tigela (300 ml)", "prefere": "xarope de guarana"}, "sorvete": {"g": 60, "nome": "1 bola"},
     "bolo": {"g": 60, "nome": "1 fatia"}, "nugget": {"g": 18, "nome": "1 nugget", "busca": "chicken nuggets"},
-    "salada": {"g": 80, "nome": "1 prato de salada", "busca": "lettuce salad"},
+    "salada": {"g": 80, "nome": "1 prato de salada", "busca": "lettuce salad",
+               "prefere": "lettuce salad with assorted vegetables including tomatoes"},
     "alface": {"g": 20, "nome": "1 porção de folhas"}, "tomate": {"g": 40, "nome": "meio tomate"},
     "pepino": {"g": 40, "nome": "meio pepino"}, "rucula": {"g": 15, "nome": "1 porção de folhas"},
     "cebola": {"g": 20, "nome": "1 porção"}, "vinagrete": {"g": 40, "nome": "2 colheres de sopa"},
@@ -303,7 +312,27 @@ FILLER = re.compile(
 NEGATION = re.compile(r"\b(nao|nunca|nem|errad\w*|esqueci|corrig\w*|na verdade)\b")
 ITEM_SPLIT = re.compile(r"\s*(?:(?<!\d),|,(?!\d)|;|\+|\be\b|\balem de\b|\bmais\b|\bjunto com\b|\bjunto de\b|"
                         r"\s-\s|\n)\s*")
-QTY_RE = re.compile(rf"(?:(?<![\w.,])({NUM})|\b({NUMWORD_RE})\b)\s*(?:x\s*)?(?:(?:de\s+)?({UNIT_RE})\b)?", re.I)
+QTY_RE = re.compile(rf"(?:(?<![\w.,])({NUM})|\b({NUMWORD_RE})\b)\s*(?:x(?![a-z])\s*)?(?:(?:de\s+)?({UNIT_RE})\b)?", re.I)
+MASS_AT = re.compile(rf"(?<![\w.,]){NUM}\s*(?:g|gr|grs|gramas?|kg|quilos?|ml|l|litros?)\b")
+
+
+def _split_amounts(piece: str) -> list[str]:
+    """'80g brocolis 28g cenoura 150g pure' (a list without commas, as a voice message comes): one piece
+    per amount. The amount comes before the food when no food word comes before the first amount;
+    otherwise after it ('brocolis 80g cenoura 28g'). One amount is one item: '1 iogurte de 160g'.
+    (2026-12-15: the four foods of a lunch became one item and were saved as broccoli.)"""
+    found = list(MASS_AT.finditer(piece))
+    if len(found) < 2:
+        return [piece]
+    before = [w for w in FILLER.sub(" ", " " + piece[:found[0].start()] + " ").split()
+              if len(w) > 2 and w not in STOP and not LOG_VERB.fullmatch(w)]
+    cuts = [m.end() for m in found[:-1]] if before else [m.start() for m in found[1:]]
+    out, last = [], 0
+    for c in cuts:
+        out.append(piece[last:c])
+        last = c
+    out.append(piece[last:])
+    return [p for p in out if p.strip()]
 
 
 def _day_in(t: str, today: date) -> date | None:
@@ -374,11 +403,13 @@ def _quantity(piece: str) -> tuple[dict, str]:
     """The amount in a piece of text and the text without it. Grams or ml said win over a count
     ("1 iogurte desnatado de 160g" is 160 g; "uma banana prata média de 70g", 70 g)."""
     t = re.sub(r"\b\d+(?:[.,]\d+)?\s*%", " ", piece)          # "whey 80%": part of the name, not an amount
+    # "1 bife" is the food; "1 bife de contra-filé" counts the food after it (2026-12-15: "e 1 bife" was lost)
+    t = re.sub(rf"(?<![\w.,])((?:{NUM}|{NUMWORD_RE}))\s+(bifes?|files?)\b(?!\s+de\b)", r"\1 un \2", t)
     out: dict[str, Any] = {}
     found = []
     for q in QTY_RE.finditer(t):
         number, word, unit = q.group(1), q.group(2), q.group(3)
-        if number and not unit and re.match(r"[a-z]", t[q.end(1):]):      # "7up", "b12"
+        if number and not unit and re.match(r"[a-wyz]|x[a-z]", t[q.end(1):]):      # "7up", "b12"; "2x arroz" counts
             continue
         if word and not unit and not re.match(r"\s*(?:de\s+)?[a-z]", t[q.end(2):]):
             continue
@@ -412,6 +443,11 @@ def _quantity(piece: str) -> tuple[dict, str]:
             drop.append(found[0][0])
         for d in sorted(drop, key=lambda m: -m.start()):
             t = t[:d.start()] + " " + t[d.end():]
+    if not mass and (m := re.search(r"\b(latinha|lata|long neck|garrafa)\b", t)):    # "uma coca lata"
+        u = "lata" if m.group(1) == "latinha" else m.group(1)
+        out["qtd"] = out.get("qtd") or 1.0
+        out["unidade"], out["gramas_unidade"] = UNITS[u]
+        t = t[:m.start()] + " " + t[m.end():]
     elif re.search(r"\b(metade|meia|meio)\b", t):
         m = re.search(r"\b(metade|meia|meio)\b(?:\s+de)?(?:\s+(?:um|uma))?\b", t)
         out["qtd"], out["unidade"] = 0.5, "unit"
@@ -452,6 +488,7 @@ def _item(piece: str, original: str, vocab: set[str], lenient: bool = False) -> 
         com.append(m.group(1))
     rest = re.sub(r"\b(?:com|c/) (?:pouc[oa] |muit[oa] |bastante )?\w+(?: de \w+)?", " ", rest)
     rest = re.sub(r"\bem po\b|\bem pedacos\b|\bsabor natural\b|\bao ponto\b|\bmal passad[oa]\b", " ", rest)
+    rest = re.sub(r"\b(mc|mequi|mec)\b(?!\s*donald)", " mcdonalds ", rest)    # "do mc", "do méqui"
     brand = None
     for b in sorted(BRANDS, key=len, reverse=True):
         if re.search(rf"\b{b}\b", rest):
@@ -534,7 +571,7 @@ def parse(text: str, now: datetime, vocab_extra: set[str] | None = None, answer:
     for c in clauses:
         t = c["t"]
         if answer:
-            t = CORRECTING.sub(" ", t)
+            t = YES_TAIL.sub(" ", CORRECTING.sub(" ", t))    # "o quiabo foi cozido, o resto certo"
         if "?" in c["orig"] or NEGATION.search(t):
             rest.append(c["orig"].strip())
             items_by_clause.append((c, []))
@@ -554,7 +591,7 @@ def parse(text: str, now: datetime, vocab_extra: set[str] | None = None, answer:
             return " , " + m.group(1)
         body = re.sub(r"\b(?:com|c/) (?!pouc|muit|bastante)(\w+)", side, body)
         found = []
-        for piece in ITEM_SPLIT.split(body):
+        for piece in (q for part in ITEM_SPLIT.split(body) if part for q in _split_amounts(part)):
             if piece and piece.strip():
                 it = _item(piece.strip(), piece, vocab, lenient=bool(c["meal"] or LOG_VERB.search(t)))
                 if it:
@@ -650,7 +687,9 @@ NOISE = {"coracao", "figado", "moela", "miudo", "miudos", "dorso", "pescoco", "p
          "school", "baby", "infant", "toddler", "dry", "dehydrated", "imitation", "sprouted",
          "immature", "glutinous", "mix", "canned", "frozen", "prepared from", "from granules", "concentrate",
          "industrializada", "industrializado", "instantaneo", "instant", "powder", "flakes", "dried",
-         "from restaurant", "from school", "salgado", "salgada", "salted", "chips"}
+         "from restaurant", "from school", "salgado", "salgada", "salted", "chips", "replacement", "substitute",
+         "anhydrous", "meatless", "leaves", "shoots", "tops", "folhas", "broto", "slider", "mini", "cabra", "goat",
+         "bufala", "buffalo", "ovelha", "sheep", "tahitian"}
 FAST_WORDS = ("from fast food", "fast food", "mcdonald", "burger king", "wendy", "denny", "applebee", "friday",
               "restaurant")
 COMPOSITE = re.compile(r"\s(?:\+|com|with|e|and|&)\s|\+")
@@ -674,6 +713,14 @@ def score(item: dict, cand: dict) -> float | None:
     s = {"hist": 5.0, "taco": 3.0, "user": 3.5, "usda": 2.0, "off": -2.0}.get(src or "", 0.0)
     if src == "hist" and int(cand.get("count") or 0) >= 2:
         s += 0.5
+    if src == "hist" and cand.get("origem") == "off" and not item.get("marca"):
+        unsaid = [w for w in flat(name).split() if len(w) > 2 and not w.isdigit() and w not in STOP
+                  and not any(covers(x, w) for x in want)]
+        if unsaid:    # "Alpine Milk" (a chocolate) is not "leite" (2026-12-15)
+            s -= 4.0
+    band = (PORTIONS.get(kn(item.get("nome_busca") or item["nome"])) or {}).get("kcal")
+    if band and kcal is not None and not band[0] <= kcal <= band[1]:
+        s -= 4.0
     brand_said = item.get("marca")
     if src == "off" and not brand_said:
         s -= 2.0
@@ -688,6 +735,12 @@ def score(item: dict, cand: dict) -> float | None:
     parts = {x for w in want for x in [w] + w.split() if len(x) >= 3 and x not in STOP}
     head_ok = (any(covers(x, head) for x in parts) or bool(set(want) & GENERIC_HEADS.get(fh.strip(), set()))
                or any(len(e) >= 4 and _en_has(e, fh) for w in want for t in EN.get(w, []) for e in t.split()))
+    if head_ok and src == "usda":    # the first part of the name, read head-last
+        hw = fh.split()
+        mine = {e for w in want for t in EN.get(w, [w]) for e in t.split()} | set(want)
+        at = next((k for k, w in enumerate(hw) if any(w == m or w.rstrip("s") == m for m in mine)), None)
+        if at and any(w in EN_FOODS for w in hw[:at]):
+            head_ok = False
     cand["_cabeca"] = head_ok
     if not head_ok:
         if src in ("off", "user"):
@@ -703,10 +756,16 @@ def score(item: dict, cand: dict) -> float | None:
     has = {code for code, (pt, en) in PREP_NAMES.items()
            if any(f" {w} " in fl for w in pt) or any(f" {w} " in fl for w in en)}
     for q in (has - preps) & QUALIFIERS:
+        if q == "integral" and any(w in ("leite", "iogurte", "milk", "yogurt") for w in want):
+            continue    # whole milk is the plain milk
         s -= 3.0
     p_ = PORTIONS.get(kn(item.get("nome_busca") or item["nome"])) or {}
-    if p_.get("prefere") and f" {flat(p_['prefere']).strip()} " in fl:
-        s += 2.5
+    pref = f" {flat(p_['prefere']).strip()} " if p_.get("prefere") else None
+    if pref and (fl.startswith(pref) or (cand["_cabeca"] and pref in fl)):
+        # the lexicon's choice for the plain word ("salada"): at the start of the name, or in a name that
+        # is the food ("Chocolate milk, whole" has "milk whole" in it and is not milk)
+        s += 4.0 + (0.0 if cand["_cabeca"] else 2.5)
+        cand["_cabeca"] = True
     for p in preps:
         if p in has:
             s += 2.0
@@ -809,7 +868,7 @@ def usda_query(item: dict) -> str | None:
             return None
         words.append(en[0])
     for code in item.get("preps") or ([p["prep"]] if p.get("prep") else []):
-        en = PREP_NAMES.get(code, ([], []))[1]
+        en = ["cooked"] if code == "refogado" else PREP_NAMES.get(code, ([], []))[1]    # no "sauteed okra"
         if en:
             words.append(en[0])
     return " ".join(words) or None
@@ -868,7 +927,8 @@ def unit_name(unit: str | None, qtd: Any) -> str:
 # ---------------------------------------------------------------- answers to the list
 
 YES_TAIL = re.compile(r"\b(pode (salvar|lancar|registrar|mandar)|salva|lanca|manda ver|confirmo|tudo certo|"
-                      r"o resto (ta|esta) certo|resto ok|o resto pode)\b")
+                      r"(?:o )?resto (?:(?:ta|esta|tudo|todo|eh|e) )?(?:certo|ok|beleza|bom|pode \w+)|"
+                      r"(?:os |as )?outr[oa]s (?:(?:estao|tao|sao) )?(?:cert[oa]s|ok)|o resto pode)\b")
 HOLD = re.compile(r"\b(espera|aguarda|nao salva|nao lanca|ainda nao|calma)\b")
 
 
@@ -922,7 +982,7 @@ def parse_answer(text: str, numbers_open: list[int]) -> dict:
     meal = _meal_in(t)
     if meal and not out["mudancas"]:
         out["refeicao"] = meal
-    leftover = " ".join(rest)
+    leftover = "\n".join(rest)    # lines kept: a list sent again is still a list (2026-12-15)
     lp = L.plain(leftover)
     if leftover and not (L.is_yes(lp) and len(lp.split()) <= 4):
         out["novos"] = leftover
@@ -1007,6 +1067,11 @@ MEAL_IS = re.compile(r"\b(e|eh|sao|foi|foram|era|eram|vai|vao|fica|ficam|vai pro
                      r"(o |a |no |na |pro |pra )?(cafe da manha|cafe|almoco|janta|jantar|lanches?|lanche da \w+)\b")
 
 
+# an answer about an item by its number: "2 é picanha", "2b", "2 150 g", "o 2", "tira o 2" (not "80g brócolis")
+ITEM_REF = re.compile(r"^\s*(?:(?:o |a |item )?\d{1,2}(?:\s*[a-c]\b|\s+(?:e|eh|foi|era|sao)\b|\s*[=:-]|\s+\d|\s*$)"
+                      r"|(?:tira|tire|remove|remova|apaga)\b)")
+
+
 def route(text: str, draft_open: bool, recent_saved: bool, now: datetime | None = None,
           open_names: list[str] | None = None) -> str | None:
     """'lancar', 'responder' or None (the model answers): what to do with a message without asking the
@@ -1018,10 +1083,16 @@ def route(text: str, draft_open: bool, recent_saved: bool, now: datetime | None 
     t = L.plain(raw)
     if "?" in raw or OTHER_INTENT.search(t):
         return None
-    if draft_open and (ANSWER_START.search(t) or L.answer_kind(t) or CORRECTION.search(t)):
+    # "1 iogurte de 160g e 40g de granola" starts with a count, not with item 1 of the list: a number
+    # followed by a food that isn't the open item it would name
+    lead = re.match(r"^\s*\d{1,2}\s+([a-z]{2,}.*)$", t)
+    counted = bool(lead) and not re.match(r"(e|eh|foi|era|sao|tira|nao|sim)\b", lead.group(1)) \
+        and not any(similar(lead.group(1), n) for n in open_names or [])
+    if draft_open and ((ANSWER_START.search(t) and not counted) or L.answer_kind(t) or CORRECTION.search(t)):
         return "responder"
-    if recent_saved and CORRECTION.search(t):
-        return "responder"
+    if recent_saved and (CORRECTION.search(t) or (ITEM_REF.match(t) and not counted
+                                                   and not re.fullmatch(r"\s*\d{1,2}\s*", t))):
+        return "responder"    # "2 é picanha" after everything was saved (2026-12-15: it went to the model)
     p = parse(raw, now or datetime.now())
     items = [i for g in p["grupos"] for i in g["itens"]]
     if not items:
@@ -1031,6 +1102,11 @@ def route(text: str, draft_open: bool, recent_saved: bool, now: datetime | None 
     if CORRECTION.search(t) or NEGATION.search(t):
         return "responder" if (draft_open or recent_saved) else None
     if draft_open:
+        # a list of foods, each with its amount, is the meal told (again): logged anew, and what the
+        # draft still asked about those foods is replaced (2026-12-15: the lunch sent again was read as
+        # one answer and became one item)
+        if len(items) >= 2 and len(amounts) == len(items):
+            return "lancar"
         about_open = any(similar(i["nome"], n) for i in items for n in open_names or [])
         if about_open or not amounts or MEAL_IS.search(t) or not LOG_VERB.search(t) and not _meal_in(t):
             return "responder"

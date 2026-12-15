@@ -2160,6 +2160,40 @@ def _repeat_of(draft: dict, it: dict, said: str | None) -> bool:
     return any(o.get("turn") == it.get("turn") for o in same) or not L.mentions(said, it["nome"])
 
 
+MORE = re.compile(r"\b(mais|outr[oa]s?|de novo|novamente|repeti\w*|segund[oa]|tambem)\b")
+
+
+async def _sent_again(draft: dict, it: dict, said: str | None, days: dict) -> bool:
+    """A list sent again (it wasn't saved, or the person thought so): an item of it already in the diary
+    with the same meal, day and grams (±1 g) and a name that is the same food isn't saved twice. One
+    food told alone is a second serving, always saved (rule 3); so is anything said with 'mais'/'outro'.
+    (2026-12-15: the lunch sent again would have saved its broccoli a second time.)"""
+    if it.get("tipo") == "suplemento" or MORE.search(L.plain(said or "")):
+        return False
+    mine = [o for o in draft["itens"] if o.get("turn") == it.get("turn") and o.get("estado") not in L.CLOSED]
+    grams, day, slot = _num(it.get("gramas")), it.get("day"), it.get("slot")
+    if len(mine) < 2 or not (grams and day and slot):
+        return False
+    if day not in days:
+        try:
+            days[day] = await _on("GET", f"/api/v1/diary/{day}")
+        except HealthError:
+            days[day] = {}
+    just_saved = {o.get("entry") for o in mine}
+    ref = (it.get("ref") or {}).get("id")
+    words = C.content(it["nome"])
+    for meal in (days[day] or {}).get("meals") or []:
+        if meal.get("id") != slot:
+            continue
+        for e in meal.get("entries") or []:
+            name = str((e.get("snapshot") or {}).get("name") or e.get("name") or "")
+            if e.get("id") in just_saved or abs(float(e.get("amount") or 0) - grams) > 1:
+                continue
+            if (ref and e.get("foodId") == ref) or (words and all(C.covers(w, name) for w in words)):
+                return True
+    return False
+
+
 async def _save_item(it: dict) -> str | None:
     """Saves one ready item: a diary entry or a supplement dose. Returns what went wrong, or None."""
     note = f"às {it['at']}" if it.get("at") else None
@@ -2227,11 +2261,11 @@ async def _verify(items: list[dict]) -> list[str]:
 
 async def _save_ready(draft: dict, lote: int, said: str | None) -> list[str]:
     """Saves every ready item into batch `lote`; returns the problems to tell."""
-    problems, saved = [], []
+    problems, saved, days = [], [], {}
     for it in draft["itens"]:
         if it.get("estado") != "pronto":
             continue
-        if _repeat_of(draft, it, said):
+        if _repeat_of(draft, it, said) or await _sent_again(draft, it, said, days):
             it["estado"], it["lote_pedido"] = "repetido", lote
             continue
         error = await _save_item(it)
@@ -2242,7 +2276,11 @@ async def _save_ready(draft: dict, lote: int, said: str | None) -> list[str]:
         it["lote"] = lote
         saved.append(it)
         if (it.get("novo") or it.get("nome_original")) and it.get("tipo") in ("alimento", "prato"):
-            for name in {it["nome"], it.get("nome_original") or it["nome"]}:    # rule 5: what they chose stays
+            # rule 5: what they chose stays, under the name the item has now. Never under the name of
+            # what it replaced ("4 é fraldinha" doesn't make picanha fraldinha), nor a name with digits
+            # (2026-12-15: "picanha" was learned as broccoli from a misread answer)
+            name = str(it["nome"])
+            if not re.search(r"\d", name) and len(name.split()) <= 6:
                 L.learn(name, it["ref"], it["tipo"])
     if saved:
         draft["lotes"].append({"n": lote, "at": time.time()})
@@ -2259,7 +2297,7 @@ def _next_lote(draft: dict) -> int:
 
 def _target(draft: dict, raw: dict) -> dict | None:
     """The draft item a correction is about: by its number, else by a name it shares words with."""
-    live = [i for i in draft["itens"] if i.get("estado") not in ("desfeito", "removido", "repetido")]
+    live = [i for i in draft["itens"] if i.get("estado") not in L.CLOSED]
     n = raw.get("numero")
     if n is not None and str(n).strip().isdigit():
         same = [i for i in live if int(i.get("n") or 0) == int(str(n).strip())]
@@ -2427,6 +2465,56 @@ async def _replace(it: dict, pi: dict, today: date, problems: list[str]) -> bool
     it["ok"] = True
     _settle2(it)
     return True
+
+
+STALE_S = 3 * 3600     # a question nobody answered for this long is dropped when a new meal is told
+
+
+def _tidy_pending(draft: dict, placed: list[tuple[dict, str | None, str | None]], now: datetime) -> list[str]:
+    """Before a new message is logged: the open items it tells again are replaced by it (2026-12-15: the
+    lunch sent again was read as an answer to the old list); open items older than STALE_S are dropped
+    and said so. Saved items are never touched here."""
+    dropped = []
+    for it in draft["itens"]:
+        if it.get("estado") not in L.OPEN or it.get("estado") == "confirmar":
+            continue
+        again = any((C.similar(pi["nome"], it["nome"]) or C.similar(pi["nome"], it.get("nome_original") or ""))
+                    and (not slot or not it.get("slot_dito") or it["slot_dito"] == slot)
+                    and (not dia or not it.get("dia") or it["dia"] == dia)
+                    for pi, slot, dia in placed)
+        if again:
+            it["estado"] = "substituido"
+            continue
+        try:
+            age = now.timestamp() - datetime.fromisoformat(str(it.get("msg_time"))).timestamp()
+        except ValueError:
+            age = 0
+        if age > STALE_S:
+            it["estado"] = "descartado"
+            dropped.append(f"{it['nome']} {L._amount(it)}".strip())
+    return ["Deixei de lado, sem salvar, o que esperava resposta desde antes: " + ", ".join(dropped)
+            + ". Se quiser, mande de novo."] if dropped else []
+
+
+async def _upgrade_old(draft: dict, now: datetime) -> list[dict]:
+    """Open items of the PIPA-51 format (a name and catalogue options, nothing read from words) found
+    again the PIPA-52 way, keeping their grams, meal and day. Returns them: they are shown, not saved,
+    in this answer (2026-12-15: the options of the old format were shown again after the update)."""
+    redone = []
+    for it in draft["itens"]:
+        if it.get("estado") not in L.OPEN or it.get("estado") == "confirmar" or it.get("parse"):
+            continue
+        if it.get("origem") != "texto" or it.get("tipo") == "suplemento":
+            continue
+        grams = _num(it.get("gramas_ditas")) or _num(it.get("gramas"))
+        found = [i for g in C.parse(f"comi {L.fmt(grams) + ' g ' if grams else ''}{it['nome']}", now)["grupos"]
+                 for i in g["itens"]]
+        pi = found[0] if found else {"nome": L.plain(it["nome"]), "preps": [], "com": [], "sem": [], "marca": None,
+                                      "fast": False, "texto": it["nome"], "gramas": grams}
+        it["parse"], it["opcoes"], it["ref"] = pi, [], None
+        await _resolve_into(it, pi, now.date())
+        redone.append(it)
+    return redone
 
 
 async def photo_draft(tool: "_HealthTool", analysis: dict, refeicao: str | None, data: str | None,
@@ -2666,11 +2754,12 @@ class DiaryTool(_HealthTool):
             return ("Nothing logged: I found no food with a name in this message. If the person told what they "
                     "ate, call diario(acao='lancar', itens=[{nome, gramas or porcao}]); otherwise answer them.")
         lote = _next_lote(draft)
-        for g in groups:
-            slot, dia = _meal_and_day(g, slots, slot_all, day_all, now)
-            for pi in g["itens"]:
-                await _add_parsed(draft, pi, slot, dia, at, now, turn)
-        problems = await _save_ready(draft, lote, said)
+        placed = [(pi, *_meal_and_day(g, slots, slot_all, day_all, now)) for g in groups for pi in g["itens"]]
+        notes = _tidy_pending(draft, placed, now)
+        await _upgrade_old(draft, now)
+        for pi, slot, dia in placed:
+            await _add_parsed(draft, pi, slot, dia, at, now, turn)
+        problems = notes + await _save_ready(draft, lote, said)
         text = L.render(draft, lote, now.date(), extra=problems)
         return _answer(draft, session, turn, sig, L.ready(text, LANCAR_NOTE))
 
@@ -2684,7 +2773,7 @@ class DiaryTool(_HealthTool):
         draft = L.load(session)
         if L.answer_kind(said) == "undo":
             return await self.desfazer()
-        live = [i for i in draft["itens"] if i.get("estado") not in ("desfeito", "removido", "repetido")]
+        live = [i for i in draft["itens"] if i.get("estado") not in L.CLOSED]
         waiting = [i for i in live if i.get("estado") in L.OPEN]
         recent = [i for i in live if i.get("estado") == "salvo"
                   and time.time() - float(i.get("salvo_em") or 0) < L.UNDO_WINDOW_S]
@@ -2696,6 +2785,7 @@ class DiaryTool(_HealthTool):
             return draft["resposta"]
         lote = _next_lote(draft)
         slots = await _meal_slots()
+        redone = await _upgrade_old(draft, now)
         t = L.plain(said)
         ans = C.parse_answer(said, [int(i.get("n") or 0) for i in waiting])
         hold = ans["esperar"] or bool(re.fullmatch(r"(nao|n)( (obrigad\w*|quero|precisa))?[.! ]*", t))
@@ -2708,6 +2798,8 @@ class DiaryTool(_HealthTool):
                     return same[-1]
             return None
 
+        if redone:    # numbers given to the old options mean nothing for the new ones
+            ans["mudancas"] = [c for c in ans["mudancas"] if numbered(int(c["n"])) not in redone]
         # "2" alone, with one item that has alternatives: that item's option 2
         choosers = [i for i in waiting if i.get("opcoes")]
         if (len(ans["mudancas"]) == 1 and ans["mudancas"][0].get("opcao_solta") and len(choosers) == 1
@@ -2828,7 +2920,7 @@ class DiaryTool(_HealthTool):
         photo = [i for i in draft["itens"] if i.get("estado") == "confirmar"]
         if not hold:
             for it in draft["itens"]:
-                if it.get("estado") == "proposto":
+                if it.get("estado") == "proposto" and it not in redone:    # searched again now: shown first
                     it["ok"] = True
             if photo:
                 draft.pop("foto_aguarda", None)
@@ -2843,7 +2935,8 @@ class DiaryTool(_HealthTool):
         problems += [] if hold else await _save_ready(draft, lote, said)
         if removed:
             problems.insert(0, "Tirei: " + ", ".join(removed) + ".")
-        head = "Ok, espero: ainda não salvei os itens abaixo." if hold else ""
+        head = ("Ok, espero: ainda não salvei os itens abaixo." if hold else
+                "Refiz a busca do que estava pendente." if redone else "")
         text = L.render(draft, lote, now.date(), head=head, extra=problems)
         return _answer(draft, session, turn, sig, L.ready(text, LANCAR_NOTE))
 
