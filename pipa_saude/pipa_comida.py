@@ -620,7 +620,8 @@ def _en_has(stem: str, fl: str) -> bool:
 def covers(word: str, cand_name: str) -> bool:
     """Whether a food's name has this word of the item, in Portuguese or the USDA's English."""
     fl = flat(cand_name)
-    nn = " " + norm(cand_name) + " "
+    # "Couve-flor" is one word: not "couve"; "contra-filé" is found squashed below
+    nn = " " + norm(re.sub(r"(?<=\w)-(?=\w)", "", str(cand_name or ""))) + " "
     if f" {word} " in nn:
         return True
     squashed = nn.replace(" ", "")
