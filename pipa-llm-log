@@ -410,7 +410,32 @@ MEAL_ONLY = re.compile(r"^((foi|era|e|eh) )?((no|na|de|do|da|pro|pra) )?(cafe( d
                        r"lanches?|lanche da (manha|tarde)|ceia|pre[ -]?treino|pos[ -]?treino)$")
 NUMBERS_ONLY = re.compile(r"^(opcao |a |o |numero )?\d{1,2}((\s*(,|e|/|\s)\s*)\d{1,2})*$")
 OPEN_STATES = {"confirmar": "waiting for a yes", "escolher": "which product", "refeicao": "which meal",
-               "gramas": "how many grams"}
+               "gramas": "how many grams", "proposto": "first time, waiting for a yes or a correction"}
+UNDO_WINDOW_S = 3 * 3600  # pipa_lancar's UNDO_WINDOW_S
+
+
+def load_comida():
+    """pipa_saude's reader of food messages (PIPA-52), from nanobot's venv: plain Python, no packages.
+    None when it isn't installed; then only answers like "sim" are routed (PIPA-51)."""
+    try:
+        import pipa_comida
+        return pipa_comida
+    except ImportError:
+        pass
+    venv = Path(os.environ.get("PIPA_VENV") or Path.home() / ".local/share/pipa/venv")
+    for site in sorted(venv.glob("lib/python3*/site-packages")):
+        if (site / "pipa_comida.py").exists():
+            sys.path.append(str(site))  # after the standard library: only these modules come from there
+            try:
+                import pipa_comida
+                return pipa_comida
+            except Exception as e:  # noqa: BLE001 - the proxy keeps working without it
+                print(f"pipa_comida didn't load: {e}", file=sys.stderr)
+                return None
+    return None
+
+
+COMIDA = load_comida()
 
 
 def answer_kind(text):
@@ -446,15 +471,30 @@ def routed_call(body, request):
     if not messages or messages[-1].get("role") != "user":
         return None
     d = draft_for(request["session"])
-    if not d:
-        return None
     older = pending_for(request["session"])  # a preview of the older 'adicionar' flow, if newer
-    if older and float(older[1].get("at") or 0) > float(d.get("updated") or 0):
+    if d and older and float(older[1].get("at") or 0) > float(d.get("updated") or 0):
         return None
-    kind = answer_kind(request["user"])
+    if not request["session"]:
+        return None
+    kind = answer_kind(request["user"]) if d else None
     if kind == "undo" and d.get("lotes"):
         return {"acao": "desfazer"}, "rascunho-desfazer"
-    if kind == "answer" and d.get("aberta"):
+    if COMIDA is not None:
+        # PIPA-52: a message telling what was eaten, or answering the diary's list in any words, goes
+        # straight to the diary with the person's text; the model never rewrites it (2026-12-15)
+        items = (d or {}).get("itens") or []
+        open_names = [i.get("nome") or "" for i in items if i.get("estado") in OPEN_STATES]
+        recent = any(time.time() - float(b.get("at") or 0) < UNDO_WINDOW_S for b in (d or {}).get("lotes") or [])
+        try:
+            where = COMIDA.route(request["user"], bool(d and d.get("aberta")), recent, datetime.now(), open_names)
+        except Exception as e:  # noqa: BLE001 - a bug here must not stop the message
+            print(f"pipa_comida.route failed: {e!r}", file=sys.stderr)
+            where = None
+        if where == "lancar":
+            return {"acao": "lancar", "texto": request["user"]}, "comida-lancar"
+        if where == "responder":
+            return {"acao": "responder", "texto": request["user"]}, "comida-responder"
+    if kind == "answer" and d and d.get("aberta"):
         return {"acao": "responder"}, "rascunho-responder"
     return None
 

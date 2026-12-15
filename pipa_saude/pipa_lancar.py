@@ -21,7 +21,7 @@ DRAFT_MAX_S = 6 * 3600          # a draft untouched this long is forgotten
 UNDO_WINDOW_S = 3 * 3600        # 'desfaz' undoes the last batch saved this recently
 REPEAT_WINDOW_S = 30 * 60       # the same item again this soon, not named in the message: a repeated call
 READY = "RESPOSTA PRONTA"
-OPEN = ("confirmar", "escolher", "refeicao", "gramas")   # states that wait for the person's answer
+OPEN = ("confirmar", "escolher", "refeicao", "gramas", "proposto")   # states that wait for the person's answer
 
 MEAL_ORDER = ["breakfast", "lunch", "snacks", "dinner"]
 MEAL_PT = {"breakfast": "café da manhã", "lunch": "almoço", "dinner": "jantar", "snacks": "lanches",
@@ -355,8 +355,11 @@ def save(draft: dict) -> None:
 
 
 def next_number(draft: dict) -> int:
-    """The next item's number in the list the person sees: from 1 again once nothing is open."""
-    live = [int(i.get("n") or 0) for i in draft.get("itens") or [] if i.get("estado") in OPEN + ("pronto", "rotulo")]
+    """The next item's number in the list the person sees: from 1 again once nothing is open and
+    nothing was saved for a while ("tira o 2" still means the saved item 2 while it can be undone)."""
+    now = time.time()
+    live = [int(i.get("n") or 0) for i in draft.get("itens") or [] if i.get("estado") in OPEN + ("pronto", "rotulo")
+            or (i.get("estado") == "salvo" and now - float(i.get("salvo_em") or 0) < UNDO_WINDOW_S)]
     return max(live + [0]) + 1
 
 
@@ -413,10 +416,25 @@ def _amount(i: dict) -> str:
     return f"{fmt(i['gramas'])} g" if i.get("gramas") else ""
 
 
+def short(name: Any, n: int = 48) -> str:
+    """A food's name for the reply: TACO's "Carne, bovina, picanha, com gordura, grelhada" is "picanha,
+    com gordura, grelhada"."""
+    text = re.sub(r"^(Carne, bovina|Carne, suína|Carne, ovina), ", "", str(name or "").strip())
+    return text if len(text) <= n else text[:n - 1].rstrip(" ,") + "…"
+
+
+def _food(i: dict) -> str:
+    ref = i.get("ref") or {}
+    if not ref.get("name") or i.get("tipo") == "suplemento":
+        return ""
+    tag = " (TACO)" if ref.get("taco") or ref.get("brand") == "TACO" else ""
+    return f" → {short(ref['name'])}{tag}"
+
+
 def _line(i: dict, number: bool = False) -> str:
     amount = _amount(i)
     kcal = i.get("kcal")
-    text = f"{i['nome']}" + (f" {amount}" if amount else "")
+    text = f"{i['nome']}" + (f" {amount}" if amount else "") + (_food(i) if i.get("parse") else "")
     if kcal is not None and round(float(kcal)) > 0:
         text += f" — {fmt(round(float(kcal)))} kcal"
     if i.get("usada"):
@@ -444,7 +462,7 @@ def render(draft: dict, lote: int | None, today: date, head: str = "", extra: li
             groups.setdefault(_where(i, today), []).append(i)
         for where, rows in groups.items():
             out.append(f"Salvei — {where}:")
-            out += [_line(i) for i in rows]
+            out += [_line(i, number=True) for i in rows]
     repeated = [i for i in items if i.get("estado") == "repetido" and i.get("lote_pedido") == lote]
     for i in repeated:
         out.append(f"Não lancei de novo: {i['nome']} {_amount(i)} já foi salvo há pouco. Se comeu outro, me diga.")
@@ -456,11 +474,32 @@ def render(draft: dict, lote: int | None, today: date, head: str = "", extra: li
         out += [_line(i, number=True) + ("" if i.get("ref") else " (não achei no catálogo)") for i in photo]
         out.append("Corrija pelo número (ex.: \"1 é contrafilé 170 g\", \"tira o 3\") ou diga \"sim\" para lançar"
                    + (f" no {meal} de {day_label(where['day'], today)}." if meal else ", e em qual refeição foi."))
+    proposed = [i for i in items if i.get("estado") == "proposto"]
+    if proposed:
+        groups = {}
+        for i in proposed:
+            groups.setdefault(_where(i, today) if i.get("slot") or i.get("tipo") == "suplemento" else "", []).append(i)
+        for where, rows in groups.items():
+            out.append(f"Primeira vez — {where[0].lower() + where[1:]}:" if where else "Primeira vez:")
+            for i in rows:
+                out.append(_line(i, number=True))
+                for k, o in enumerate(i.get("opcoes") or [], 1):
+                    kcal = (f" — {fmt(round(o['kcal100'] * i['gramas'] / 100))} kcal" if o.get("kcal100") is not None
+                            and i.get("gramas") else "")
+                    out.append(f"   {i['n']}{'bc'[k - 1]}) {short(o.get('name'))}" + kcal)
     asks = []
     no_meal = [i for i in items if i.get("estado") == "refeicao"]
-    if no_meal:
+    if no_meal and any(i.get("parse") for i in no_meal):    # what each one is, then one question (rule 2)
+        out.append("Entendi:")
+        for i in no_meal:
+            out.append(_line(i, number=True) + (" (primeira vez)" if i.get("novo") else ""))
+            for k, o in enumerate(i.get("opcoes") or [], 1):
+                out.append(f"   {i['n']}{'bc'[k - 1]}) {short(o.get('name'))}")
+        asks.append("• Em qual refeição foi isso? Café da manhã, almoço, lanche ou jantar?")
+    elif no_meal:
         names = ", ".join(f"{i['nome']} {_amount(i)}".strip() for i in no_meal)
-        asks.append(f"• Em qual refeição foi {names}? Café da manhã, almoço, lanche ou jantar?")
+        asks.append(f"• Em qual refeição foi {names}? Café da manhã, almoço, lanche ou jantar?"
+                    if len(no_meal) < 4 else "• Em qual refeição foi isso? Café da manhã, almoço, lanche ou jantar?")
     choose = newest_first([i for i in items if i.get("estado") == "escolher"])
     for i in choose:
         opts = "\n".join(f"   {k}) {o['name'][:70]}" + (f", {o['brand'][:30]}" if o.get("brand") else "")
@@ -471,19 +510,26 @@ def render(draft: dict, lote: int | None, today: date, head: str = "", extra: li
         if i.get("estado") == "gramas":
             asks.append(f"• Quantos gramas de {i['nome']}?")
         elif i.get("estado") == "rotulo" and not i.get("avisado"):
-            asks.append(f"• {i['nome']}: {i.get('motivo') or 'não achei no catálogo nem no Open Food Facts'}. "
-                        "Me manda a foto da tabela nutricional.")
+            asks.append(f"• {i['n']}) {i['nome']}: {i.get('motivo') or 'não achei no catálogo nem no Open Food Facts'}. "
+                        f"Diga o que é com outras palavras (\"{i['n']} é …\") ou mande a foto da tabela nutricional.")
             i["avisado"] = True
     if asks:
-        out.append("Falta:" if (saved or photo) else "Antes de lançar:")
+        out.append("Falta:" if (saved or photo or proposed or no_meal) else "Antes de lançar:")
         out += asks
         if len(choose) > 1:
             out.append("Responda com os números na ordem (ex.: \"2 e 1\").")
         if choose:
             out.append("Se não for nenhum, diga o nome com a marca ou mande a foto do rótulo.")
     out += extra or []
-    if saved:
-        out.append("Se algo estiver errado, diga \"desfaz\" ou corrija pelo nome.")
+    if proposed or no_meal:
+        n = (proposed or no_meal)[0]["n"]
+        alt = next((i for i in proposed if i.get("opcoes")), None)
+        examples = ([f"\"{alt['n']}b\""] if alt else []) + [f"\"{n} é …\"", f"\"{n} 150 g\"", f"\"tira o {n}\""]
+        out.append(("Diga \"sim\" para lançar" if not no_meal else "Responda a refeição")
+                   + ", ou corrija numa mensagem só (" + ", ".join(examples) + "). "
+                   "O que você não corrigir eu lanço com a sua resposta.")
+    elif saved:
+        out.append("Se algo estiver errado, diga \"desfaz\" ou corrija pelo número.")
     return "\n".join(t for t in out if t)
 
 

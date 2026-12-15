@@ -408,36 +408,71 @@ share the GPU, and the model-call page shows it.
 
 ## Logging food
 
-The model only passes what the person said: `diario(acao="lancar", itens=[{nome, gramas or
-porcao}], refeicao)`. `pipa_saude` does the rest and writes the reply itself:
+A message telling what the person ate never goes through the model. `pipa-llm-log` recognises
+it and calls `diario(acao="lancar", texto=<the message as written>)` itself; `pipa_saude` reads
+the text, finds each food and writes the reply. The goal (PIPA-52) is two messages at most: the
+person's, and one answer to a single question.
 
-- **Finding each item**, in this order: the person's own names (`apelidos.json` in the state
-  directory, learned from their answers: "contrafilé" is the steak they chose the first time),
-  their last 21 days in the diary, their own supplements, then the catalogue and Open Food
-  Facts. Meat in a meal is taken cooked, and cooked grains before raw ones.
+- **Reading the message** (`pipa_comida.parse`): meals and days, also told beside a list
+  ("80g brócolis / 28g cenoura / Almoço de ontem") or once for the whole message; a dinner told
+  in the morning is last night's. Items split on lines, commas, "e", "+", "além de", and "com"
+  when another food or an amount follows ("estrogonofe com arroz", "água de coco com 20 g de
+  inulina"); "com bacon", "com queijo", "com manteiga" stay with the dish. Amounts: grams and
+  ml (they win over a count: "1 iogurte de 160g"), number words, spoons, ladles, slices, "metade",
+  sizes ("porção pequena"). Preparations (cozido, grelhado, frito, caseiro, integral, duplo...)
+  and brands are kept apart from the name.
+- **Finding each item** (`pipa_saude._resolve_item`), in this order:
+  1. the person's aliases (`apelidos.json`), also written another way ("contra filé" is
+     "contrafilé", "creatina dux" is "creatina", but "arroz integral" is not "arroz");
+  2. their diary of the last 45 days, matched in Portuguese or in the catalogue's English
+     ("purê" finds "Potatoes, mashed, home-prepared" they logged before);
+  3. the TACO table (`pipa_taco`, 597 Brazilian foods), created in openNutrition with brand
+     "TACO" the first time one is saved;
+  4. openNutrition's catalogue, searched with the Portuguese name and with the USDA's English
+     (`pipa_comida.EN`, ~250 words: "picanha" is "top sirloin cap"), and Open Food Facts only
+     for a brand the person said;
+  5. Claude (when configured, within `PIPA_CLAUDE_MAX_PER_DAY`), for a name nothing above
+     knows: it gives catalogue terms, kept in `claude-nomes.json` so a name costs one call.
+- **Only foods that are the item:** a candidate needs every word of the name, in Portuguese or
+  in English, and the food must be the first part of its name ("Almôndega de patinho com purê"
+  is not purê; "Couve, manteiga" is not butter). Then a score: the person's history, their own
+  foods, TACO, the USDA, Open Food Facts last; the preparation said or usual for that food
+  (meat, grains, beans and vegetables cooked; fruit and salad raw); fewer words not said;
+  penalties for baby food, dry mixes, organs, juices and pulps not said, restaurant brands not
+  said, and a double or whole-grain one not said.
 - **Where it goes:** a supplement with at least 1 g of protein, carbs, fat or fibre per serving
-  is logged as a food (its twin in the catalogue) in the meal named, or in snacks; one with only
-  micronutrients goes to the day's supplements. A food with no meal named gets one question for
-  all items.
-- **Amounts:** grams as said, or the person's words ("metade", "1 colher de sopa", "2 unidades")
-  read against the food's servings, a portion learned for that name, or household measures; the
-  reply says how many grams were used.
-- **What is saved at once:** items the person has logged before. New or ambiguous ones (a first
-  time, several catalogue matches, no amount) get one numbered question; their answer ("2",
-  "almoço", "sim") becomes an alias for next time. Repeats are always separate entries; only the
-  same message processed twice is skipped. The time is the message's, unless they said another.
+  is logged as a food in the meal named, or in snacks; one with only micronutrients goes to the
+  day's supplements. A food with no meal named is shown with the others and the meal is asked
+  once; the answer saves them.
+- **Amounts:** grams as said; a portion learned for that name; what the person usually eats of
+  it (their history), when they said no amount or one unit; the portion table
+  (`pipa_comida.PORTIONS`: "1 concha" of beans is 140 g, a small portion of fries 80 g) or the
+  catalogue's serving for a count. The reply says how the grams were found.
+- **What is saved at once:** what the person logged before. A first time is proposed with its
+  default and, when close, one or two alternatives ("4b"); one answer settles everything: "sim",
+  "4b", "4 é fraldinha", "4 150 g", "tira o 4", a meal, a description ("o purê era caseiro com
+  manteiga"), a correction of a saved item ("a janta na verdade foi um double cheese burguer com
+  bacon"), new foods. What the answer doesn't change is saved with it, unless it says to wait
+  ("espera", "não salva"). What was chosen becomes an alias. Repeats are always separate
+  entries; only the same message processed twice is skipped. The time is the message's, unless
+  they said another.
 - **The draft:** each conversation's list lives in `rascunho/` in the state directory for 6
   hours. `corrigir` changes only the items it names (`numero`, new grams, meal or name, or
-  `remover`), `desfazer` removes the last batch saved (3 hours), and nothing else deletes
-  entries. A photo opens the same draft, with every food on its own line.
+  `remover`, only for an item the person's message names), `desfazer` removes the last batch
+  saved (3 hours), and nothing else deletes entries. A photo opens the same draft, with every food on its own line.
 - **The reply:** the tool's result starts with `RESPOSTA PRONTA` and holds the pt-BR text between
   `<<<` and `>>>`. `pipa-llm-log` sends that text to the person as it is, without another model
   call; when the model also called other tools or the person asked something else, its answer
   goes after the text, and a model answer that rewrote the diary's list is replaced by it.
-- **Answers without the model:** while the draft has a question open, a message that is only a
-  yes, numbers or a meal ("sim", "o 2", "[transcription: almoço]") is turned by `pipa-llm-log`
-  into `diario(acao="responder")` directly, and "desfaz" into `desfazer`. Anything else reaches
-  the model with a note saying what is open.
+- **Without the model** (`pipa_comida.route`, which `pipa-llm-log` loads from nanobot's venv): a
+  message telling food (a verb like "comi" or "adiciona", a meal, or a list with amounts) goes to
+  `lancar`; while the draft is open, or for a while after a save, an answer or a correction in any
+  words goes to `responder`, with the person's text; "desfaz" goes to `desfazer`. A photo, a
+  question, or another request (create a food from a label, read or clean a day, shopping,
+  exercise...) reaches the model as before, with a note when a question of the diary is open.
+- **The TACO table:** Tabela Brasileira de Composição de Alimentos, 4ª edição, NEPA/UNICAMP
+  (2011), which may be reproduced citing the source; `pipa_taco.py` was generated from the CSVs
+  of [raulfdm/taco-api](https://github.com/raulfdm/taco-api) (MIT).
 - **Loops:** the same failing call twice gets `PARE` from the tool, and `pipa-llm-log` takes the
   tools out of the next request, so the model explains and asks instead of trying a 12th time.
 
